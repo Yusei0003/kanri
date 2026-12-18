@@ -9,7 +9,10 @@ Claude Code で作ったアプリを一覧にし、**ワンクリックで起動
   アクセストークンの発行もネットワーク接続も不要です。
 - `127.0.0.1` だけで待ち受けるため、同じネットワークの他の PC からは接続できません。
 
-## デスクトップに置く（macOS）
+## Mac アプリとして使う（macOS）
+
+kanri を、専用のウインドウで開く Mac アプリ（`kanri.app`）にできます。
+Dock に出て、⌘Q やウインドウを閉じると終了する、ふつうのアプリと同じ使い心地です。
 
 ### 1. kanri を Mac に取り込む
 
@@ -26,15 +29,20 @@ git clone -b claude/zealous-fermi-4748cv https://github.com/Yusei0003/kanri.git
 > `git` が入っていない場合は「コマンドライン デベロッパ ツールをインストール」という
 > ダイアログが出ます。「インストール」を押して、終わってからもう一度実行してください。
 
-### 2. デスクトップにアイコンを作る
+### 2. アプリを作る
 
 ```bash
 cd ~/kanri
-sh scripts/install-mac.sh
+sh scripts/install-mac.sh /Applications
 ```
 
-デスクトップに **kanri** のアイコンができます。
-以降は、そのアイコンをダブルクリックするだけでブラウザに kanri が開きます。
+`/Applications`（アプリケーションフォルダ）に **kanri** ができ、Launchpad や Spotlight からも開けます。
+最後の `/Applications` を付けなければ、これまでどおりデスクトップに作ります。
+
+- アプリは Mac の上で、コマンドライン デベロッパ ツールの `swiftc` を使って組み立てます（初回は1分ほど）。
+  手元で組み立てるので、「開発元を確認できません」の警告は出ません
+- 組み立てに失敗したときは、ブラウザで開く版を作ります（表示されたエラーを Claude に見せてください）
+- 初めて開いたら、Dock のアイコンを右クリック →「オプション」→「Dock に追加」しておくと便利です
 
 > `scripts/install-mac.sh: No such file or directory` と出る場合は、
 > `cd ~/kanri` を実行し忘れています。`pwd` と打って、
@@ -42,23 +50,29 @@ sh scripts/install-mac.sh
 
 ### 3. 最新版に更新するとき
 
+kanri を終了（⌘Q）してから:
+
 ```bash
 cd ~/kanri
 git pull
-sh scripts/install-mac.sh
+sh scripts/install-mac.sh /Applications
 ```
 
 ### 使ううえでのメモ
 
-- すでに起動していれば、二重に立ち上げずタブを開くだけです
-- **終了**は画面右上の「終了」ボタン。kanri から起動したアプリもまとめて停止します
+- **終了**は ⌘Q、ウインドウを閉じる、画面右上の「終了」ボタンのどれでも同じです。
+  kanri から起動したアプリもまとめて停止します（起動中のものがあれば確認します）
+- GitHub などのリンクは、ふだん使っているブラウザで開きます
+- 「台帳を出力」は保存場所を聞いてから保存します（最初はダウンロードフォルダ）
+- 画面が固まったときは ⌘R で再読み込みします
+- 初めて「Claude Code」ボタンを押すと「kanri がターミナルを制御しようとしています」と聞かれます。
+  「OK」を押してください（あとから「システム設定 → プライバシーとセキュリティ → オートメーション」で変えられます）
 - Finder から起動すると PATH がほぼ空になるため、Homebrew・nvm・fnm・Volta・
-  公式インストーラの標準的な場所から node を自動で探します。
-  見つからないときは、その旨をダイアログで知らせます
-- 置き場所を変えたいときは引数で指定できます: `sh scripts/install-mac.sh /Applications`
+  公式インストーラの標準的な場所から node を自動で探します。見つからないときは画面に表示します
 - kanri のフォルダを移動したら、`scripts/install-mac.sh` をもう一度実行してください
-- PC を起動したら自動で立ち上げたい場合は、
-  「システム設定 → 一般 → ログイン項目」にこのアイコンを追加してください
+- Mac を起動したら自動で立ち上げたい場合は、
+  「システム設定 → 一般 → ログイン項目」に kanri を追加してください
+- 以前のブラウザで開く版がよければ: `KANRI_BROWSER_MODE=1 sh scripts/install-mac.sh`
 
 ## ターミナルから動かす
 
@@ -242,7 +256,8 @@ kanri は、各アプリの設定（名前・説明・分類・ステータス�
 ```
 server.js          HTTP サーバーと JSON API（依存なし）
 scripts/launch.sh       起動用。node を探し、起動済みならブラウザを開くだけ
-scripts/install-mac.sh  デスクトップに kanri.app を作る
+scripts/install-mac.sh  kanri.app（Mac アプリ）を作る
+macos/main.swift        Mac アプリ本体（専用ウインドウでサーバーの画面を表示する）
 scripts/make-icon.js    アイコンを生成（zlib だけで PNG を書き出す）
 lib/store.js       台帳（data/apps.json）の読み書き・自動バックアップ
 lib/manifest.js    各アプリのフォルダの kanri.json の読み書き

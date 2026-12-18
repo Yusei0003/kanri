@@ -2,6 +2,9 @@
 # kanri のランチャー。
 # すでに起動していればブラウザを開くだけ、起動していなければサーバーを立ち上げる。
 # Finder からのダブルクリック（PATH がほぼ空）でも動くよう、node を自力で探す。
+#
+# KANRI_NO_BROWSER=1 のときはブラウザを開かず、エラーもダイアログを出さずに標準エラーへ書く。
+# （Mac アプリ版 kanri.app が、サーバーの起動だけをこのスクリプトに任せるときの使い方）
 set -u
 
 APP_DIR="${KANRI_DIR:-$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)}"
@@ -15,6 +18,7 @@ notify_error() {
   title="$1"
   body="$2"
   printf '%s\n%s\n' "$title" "$body" >&2
+  [ "${KANRI_NO_BROWSER:-}" = "1" ] && return 0 # 表示はアプリ側に任せる
   if [ "$(uname -s)" = "Darwin" ] && command -v osascript > /dev/null 2>&1; then
     # AppleScript の文字列に入れるため " と \ を退避する
     escaped=$(printf '%s\n\n%s' "$title" "$body" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
@@ -23,6 +27,7 @@ notify_error() {
 }
 
 open_browser() {
+  [ "${KANRI_NO_BROWSER:-}" = "1" ] && return 0
   if command -v open > /dev/null 2>&1; then
     open "$URL"
   elif command -v xdg-open > /dev/null 2>&1; then

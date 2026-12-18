@@ -837,6 +837,11 @@ function wireEvents() {
     if (!window.confirm(`kanri を終了します。よろしいですか？${warning}`)) return;
     await api('/shutdown', { method: 'POST' });
     stopPolling();
+    // Mac アプリ版（kanri.app）ならウインドウごと閉じる
+    if (window.webkit?.messageHandlers?.kanri) {
+      window.webkit.messageHandlers.kanri.postMessage('quit');
+      return;
+    }
     document.body.innerHTML = '<p class="empty">kanri を終了しました。このタブは閉じてかまいません。</p>';
   }));
   $('#btn-cancel').addEventListener('click', () => $('#edit-dialog').close());
