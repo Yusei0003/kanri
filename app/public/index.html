@@ -75,7 +75,7 @@
       <datalist id="category-options"></datalist></div>
     <div class="field"><label for="f-repoPath">ローカルフォルダのパス</label>
       <div class="row-inline">
-        <input class="input mono" id="f-repoPath" name="repoPath" placeholder="C:\\Users\\you\\projects\\myapp">
+        <input class="input mono" id="f-repoPath" name="repoPath" placeholder="~/Documents/GitHub/myapp">
         <button type="button" class="btn" id="btn-probe" title="このフォルダから名前・起動コマンドなどを推測して埋めます">自動入力</button>
       </div>
     </div>
@@ -127,7 +127,7 @@
   <p class="hint">指定したフォルダの下（3階層まで）から git リポジトリを探します。</p>
   <div class="field"><label for="scan-root">スキャンするフォルダ</label>
     <div class="row-inline">
-      <input class="input mono" id="scan-root" placeholder="/home/you/projects">
+      <input class="input mono" id="scan-root" placeholder="例: ~/Documents/GitHub">
       <button class="btn btn-primary" id="btn-run-scan">検索</button>
     </div>
   </div>
@@ -150,7 +150,7 @@
   </p>
   <div class="field">
     <div class="row-inline">
-      <input class="input mono" id="settings-new-root" placeholder="/home/you/projects">
+      <input class="input mono" id="settings-new-root" placeholder="例: ~/Documents/GitHub">
       <button class="btn btn-primary" id="btn-add-root">追加</button>
     </div>
   </div>

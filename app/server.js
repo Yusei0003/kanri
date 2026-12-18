@@ -4,6 +4,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const { spawn } = require('node:child_process');
 
 const store = require('./lib/store');
@@ -43,6 +44,30 @@ const json = (res, code, body) => {
   res.end(payload);
 };
 
+// 入力欄に「~/Documents/GitHub」や、前後に引用符・空白が付いたパスを入れても通るようにする。
+function expandPath(value) {
+  if (typeof value !== 'string') return value;
+  let p = value.trim().replace(/^(['"])(.*)\1$/, '$2');
+  if (p === '~') p = os.homedir();
+  else if (p.startsWith('~/')) p = path.join(os.homedir(), p.slice(2));
+  if (path.isAbsolute(p) && p.length > 1) p = p.replace(/[\\/]+$/, '');
+  return p;
+}
+
+function normalizePaths(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
+  for (const key of ['repoPath', 'root']) {
+    if (typeof body[key] === 'string') body[key] = expandPath(body[key]);
+  }
+  if (Array.isArray(body.scanRoots)) body.scanRoots = body.scanRoots.map(expandPath);
+  if (Array.isArray(body.items)) {
+    for (const item of body.items) {
+      if (item && typeof item.repoPath === 'string') item.repoPath = expandPath(item.repoPath);
+    }
+  }
+  return body;
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -59,7 +84,9 @@ function readBody(req) {
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) return resolve({});
-      try { resolve(JSON.parse(raw)); } catch { reject(new Error('JSON を解釈できません')); }
+      let body;
+      try { body = JSON.parse(raw); } catch { return reject(new Error('JSON を解釈できません')); }
+      resolve(normalizePaths(body));
     });
     req.on('error', reject);
   });
