@@ -1,5 +1,5 @@
 // kanri の Mac アプリ本体。
-// scripts/install-mac.sh が Mac 上で swiftc を使ってこのファイルを組み立て、kanri.app を作る。
+// mac/install-mac.sh が Mac 上で swiftc を使ってこのファイルを組み立て、kanri.app を作る。
 // 中身は「kanri のサーバーを起動し、その画面を専用のウィンドウで表示する」だけの小さなアプリ。
 import Cocoa
 import WebKit
@@ -60,17 +60,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    // scripts/launch.sh にサーバーの起動を任せる（node を探す処理や、起動済みかの確認もそちらにある）
+    // mac/launch.sh にサーバーの起動を任せる（node を探す処理や、起動済みかの確認もそちらにある）
     func startServer() {
         if starting { return }
         starting = true
         serverReady = false
         showMessage("kanri を起動しています…", detail: "")
 
-        let script = (kanriDir as NSString).appendingPathComponent("scripts/launch.sh")
+        let script = (kanriDir as NSString).appendingPathComponent("mac/launch.sh")
         guard FileManager.default.fileExists(atPath: script) else {
             starting = false
-            showMessage("kanri のファイルが見つかりません", detail: "次の場所に kanri がありませんでした。\n\(kanriDir)\n\nkanri のフォルダを移動した場合は、ターミナルで\nsh scripts/install-mac.sh\nをもう一度実行してください。")
+            showMessage("kanri のファイルが見つかりません", detail: "次の場所に kanri がありませんでした。\n\(kanriDir)\n\nkanri のフォルダを移動した場合は、移動先で\n「kanriを更新.command」をダブルクリックしてください。")
             return
         }
 

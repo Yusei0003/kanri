@@ -1,10 +1,11 @@
 #!/bin/sh
 # kanri.app（Mac アプリ）を作る。
-#   sh scripts/install-mac.sh                → ~/Desktop に作成
-#   sh scripts/install-mac.sh /Applications  → 場所を指定（Launchpad にも出る）
-#   KANRI_BROWSER_MODE=1 sh scripts/install-mac.sh → 以前のブラウザで開く版を作る
+# ふだんは直下の「kanriを更新.command」をダブルクリックすれば、これが /Applications 向けに実行される。
+#   sh mac/install-mac.sh                → ~/Desktop に作成
+#   sh mac/install-mac.sh /Applications  → 場所を指定（Launchpad にも出る）
+#   KANRI_BROWSER_MODE=1 sh mac/install-mac.sh → 以前のブラウザで開く版を作る
 #
-# Xcode コマンドラインツール（git と一緒に入るもの）の swiftc で macos/main.swift を組み立て、
+# Xcode コマンドラインツール（git と一緒に入るもの）の swiftc で mac/main.swift を組み立て、
 # kanri 専用のウインドウで開くアプリにする。組み立てられないときはブラウザで開く版を作る。
 set -eu
 
@@ -31,7 +32,8 @@ printf 'kanri の場所: %s\n' "$APP_DIR"
 printf 'アイコンの作成先: %s\n\n' "$BUNDLE"
 
 # --- アイコン --------------------------------------------------------
-node "${APP_DIR}/scripts/make-icon.js" "${APP_DIR}/assets"
+ICON_DIR="${APP_DIR}/mac/build"
+node "${APP_DIR}/mac/make-icon.js" "$ICON_DIR"
 
 # --- バンドルを組み立てる ---------------------------------------------
 rm -rf "$BUNDLE"
@@ -46,7 +48,7 @@ NATIVE=0
 if [ "${KANRI_BROWSER_MODE:-}" != "1" ] && xcode-select -p > /dev/null 2>&1 && command -v swiftc > /dev/null 2>&1; then
   printf 'アプリを組み立てています（初回は1分ほどかかります）…\n'
   BUILD_LOG=$(mktemp)
-  if swiftc -O -swift-version 5 -o "${BUNDLE}/Contents/MacOS/kanri" "${APP_DIR}/macos/main.swift" > "$BUILD_LOG" 2>&1; then
+  if swiftc -O -swift-version 5 -o "${BUNDLE}/Contents/MacOS/kanri" "${APP_DIR}/mac/main.swift" > "$BUILD_LOG" 2>&1; then
     NATIVE=1
   else
     printf '\n警告: アプリを組み立てられませんでした。ブラウザで開く版を作ります。\n' >&2
@@ -69,10 +71,10 @@ else
   # 起動用の実行ファイル。kanri の場所を埋め込む。
   cat > "${BUNDLE}/Contents/MacOS/kanri" <<LAUNCHER
 #!/bin/sh
-# scripts/install-mac.sh が生成。直接編集しないでください。
+# mac/install-mac.sh が生成。直接編集しないでください。
 KANRI_DIR='${APP_DIR}'
 export KANRI_DIR
-exec "\${KANRI_DIR}/scripts/launch.sh"
+exec "\${KANRI_DIR}/mac/launch.sh"
 LAUNCHER
   chmod +x "${BUNDLE}/Contents/MacOS/kanri"
 fi
@@ -121,8 +123,8 @@ cat > "${BUNDLE}/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-if [ -f "${APP_DIR}/assets/kanri.icns" ]; then
-  cp "${APP_DIR}/assets/kanri.icns" "${BUNDLE}/Contents/Resources/kanri.icns"
+if [ -f "${ICON_DIR}/kanri.icns" ]; then
+  cp "${ICON_DIR}/kanri.icns" "${BUNDLE}/Contents/Resources/kanri.icns"
 else
   printf '警告: .icns を作れなかったため、標準のアイコンになります\n' >&2
 fi

@@ -122,7 +122,7 @@ function render(size) {
 }
 
 // ---- 出力 ---------------------------------------------------------
-const OUT_DIR = process.argv[2] || path.join(__dirname, '..', 'assets');
+const OUT_DIR = process.argv[2] || path.join(__dirname, 'build');
 const ICONSET = path.join(OUT_DIR, 'kanri.iconset');
 
 const SIZES = [

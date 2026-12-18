@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const history = require('./history');
 
 // テストでは KANRI_DATA_DIR で本物の台帳と分ける
-const DATA_DIR = process.env.KANRI_DATA_DIR || path.join(__dirname, '..', 'data');
+const DATA_DIR = process.env.KANRI_DATA_DIR || path.join(__dirname, '..', '..', 'data');
 const FILE = path.join(DATA_DIR, 'apps.json');
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const BACKUP_INTERVAL_MS = 30 * 60 * 1000; // 30分に1回まで

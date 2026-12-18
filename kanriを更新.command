@@ -1,0 +1,33 @@
+#!/bin/sh
+# ダブルクリックで kanri を最新版にし、Mac アプリ（kanri.app）を作り直す。
+# 初めてのときも、これで Mac アプリが作られる。
+cd "$(dirname "$0")" || exit 1
+
+finish() {
+  printf '\nEnter キーを押すと閉じます。'
+  read -r _
+  exit "$1"
+}
+
+printf '== 最新版を取り込みます ==\n'
+if ! git pull --ff-only; then
+  printf '\n最新版を取り込めませんでした。上のメッセージを Claude に見せてください。\n'
+  finish 1
+fi
+
+# /Applications に書けない（管理者でない）ときは、自分用のアプリケーションフォルダに作る
+DEST=/Applications
+if [ ! -w "$DEST" ]; then
+  DEST="$HOME/Applications"
+  mkdir -p "$DEST"
+fi
+
+printf '\n== Mac アプリを作ります（%s） ==\n' "$DEST"
+if ! sh mac/install-mac.sh "$DEST"; then
+  finish 1
+fi
+
+if curl -fsS --max-time 2 http://127.0.0.1:7788/api/health > /dev/null 2>&1; then
+  printf '\n※ kanri が起動したままです。新しい版にするには、kanri を終了（⌘Q）してから開き直してください。\n'
+fi
+finish 0

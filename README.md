@@ -31,32 +31,41 @@ git clone -b claude/zealous-fermi-4748cv https://github.com/Yusei0003/kanri.git
 
 ### 2. アプリを作る
 
-```bash
-cd ~/kanri
-sh scripts/install-mac.sh /Applications
-```
+Finder でホームフォルダの **kanri** フォルダを開き、**「kanriを更新.command」** をダブルクリックします。
 
-`/Applications`（アプリケーションフォルダ）に **kanri** ができ、Launchpad や Spotlight からも開けます。
-最後の `/Applications` を付けなければ、これまでどおりデスクトップに作ります。
-
-- アプリは Mac の上で、コマンドライン デベロッパ ツールの `swiftc` を使って組み立てます（初回は1分ほど）。
+- ターミナルが開いて、最新版の取り込みと Mac アプリの組み立てを自動で行います（初回は1分ほど）
+- `/Applications`（アプリケーションフォルダ）に **kanri** ができ、Launchpad や Spotlight からも開けます
+  （アプリケーションフォルダに書き込めないときは、ホームの「アプリケーション」フォルダに作ります）
+- アプリは Mac の上で、コマンドライン デベロッパ ツールの `swiftc` を使って組み立てます。
   手元で組み立てるので、「開発元を確認できません」の警告は出ません
 - 組み立てに失敗したときは、ブラウザで開く版を作ります（表示されたエラーを Claude に見せてください）
 - 初めて開いたら、Dock のアイコンを右クリック →「オプション」→「Dock に追加」しておくと便利です
 
-> `scripts/install-mac.sh: No such file or directory` と出る場合は、
-> `cd ~/kanri` を実行し忘れています。`pwd` と打って、
-> `/Users/あなたの名前/kanri` になっているか確かめてください。
+> ダブルクリックで「開発元が未確認のため開けません」と出たときは、
+> ファイルを右クリック →「開く」→「開く」を選んでください（初回だけです）。
 
-### 3. 最新版に更新するとき
-
-kanri を終了（⌘Q）してから:
+ターミナルで行う場合は、次と同じです。
 
 ```bash
 cd ~/kanri
-git pull
-sh scripts/install-mac.sh /Applications
+sh "kanriを更新.command"
 ```
+
+### 3. 開く
+
+- **kanri** アプリ（アプリケーションフォルダ / Launchpad / Dock）から開きます
+- kanri フォルダの **「kanriを開く.command」** をダブルクリックしても開けます。
+  Mac アプリがあればそれを、無ければブラウザで開きます
+
+### 4. 最新版に更新するとき
+
+kanri を終了（⌘Q）してから、もう一度 **「kanriを更新.command」** をダブルクリックします。
+
+> **フォルダ整理前の版から更新する場合**：以前デスクトップに作った kanri は、
+> 古い場所のファイル（`scripts/launch.sh`）を探すため開けなくなります。
+> ターミナルで `cd ~/kanri && git pull` を一度実行してから「kanriを更新.command」を
+> ダブルクリックし、新しくできた kanri を使ってください。デスクトップの古い kanri はゴミ箱へ入れてかまいません。
+> 台帳（`data/` フォルダ）はそのまま引き継がれます。
 
 ### 使ううえでのメモ
 
@@ -69,23 +78,23 @@ sh scripts/install-mac.sh /Applications
   「OK」を押してください（あとから「システム設定 → プライバシーとセキュリティ → オートメーション」で変えられます）
 - Finder から起動すると PATH がほぼ空になるため、Homebrew・nvm・fnm・Volta・
   公式インストーラの標準的な場所から node を自動で探します。見つからないときは画面に表示します
-- kanri のフォルダを移動したら、`scripts/install-mac.sh` をもう一度実行してください
+- kanri のフォルダを移動したら、「kanriを更新.command」をもう一度ダブルクリックしてください
 - Mac を起動したら自動で立ち上げたい場合は、
   「システム設定 → 一般 → ログイン項目」に kanri を追加してください
-- 以前のブラウザで開く版がよければ: `KANRI_BROWSER_MODE=1 sh scripts/install-mac.sh`
+- ブラウザで開く版がよければ: `KANRI_BROWSER_MODE=1 sh mac/install-mac.sh /Applications`
 
 ## ターミナルから動かす
 
 Node.js 18 以上が入っていれば、インストール作業は不要です。
 
 ```bash
-node server.js
+node app/server.js
 ```
 
 `npm start` でも同じです。起動するとブラウザで <http://localhost:7788> が開きます。
 
-- ポートを変えたいとき: `PORT=8080 node server.js`
-- ブラウザを自動で開かせたくないとき: `KANRI_NO_OPEN=1 node server.js`
+- ポートを変えたいとき: `PORT=8080 node app/server.js`
+- ブラウザを自動で開かせたくないとき: `KANRI_NO_OPEN=1 node app/server.js`
 - 終了は `Ctrl + C`、または画面右上の「終了」ボタン。
   どちらでも、kanri から起動したアプリをまとめて停止してから終了します
 
@@ -254,23 +263,33 @@ kanri は、各アプリの設定（名前・説明・分類・ステータス�
 ## 構成
 
 ```
-server.js          HTTP サーバーと JSON API（依存なし）
-scripts/launch.sh       起動用。node を探し、起動済みならブラウザを開くだけ
-scripts/install-mac.sh  kanri.app（Mac アプリ）を作る
-macos/main.swift        Mac アプリ本体（専用ウインドウでサーバーの画面を表示する）
-scripts/make-icon.js    アイコンを生成（zlib だけで PNG を書き出す）
-lib/store.js       台帳（data/apps.json）の読み書き・自動バックアップ
-lib/manifest.js    各アプリのフォルダの kanri.json の読み書き
-lib/history.js     変更履歴（data/history.jsonl）
-lib/issues.js      「要対応」の判定
-lib/csv.js         台帳の CSV 出力
-lib/gitops.js      取り込み・新規作成・保存（コミットと送信）の git 操作
-lib/templates.js   新しく作るときのひな形（CLAUDE.md など）
-lib/runner.js      子プロセスの起動・停止・ログ保持
-lib/git.js         git コマンドからブランチ・最終コミット・未送信コミットを取得（30秒キャッシュ）
-lib/scan.js        フォルダ走査と起動コマンドの推測
-public/            画面（素の HTML / CSS / JavaScript）
-data/              台帳・履歴・バックアップ。git 管理からは除外しています
+kanriを開く.command     ダブルクリックで kanri を開く
+kanriを更新.command     ダブルクリックで最新版を取り込み、Mac アプリを作り直す
+README.md               この説明
+package.json            npm start 用（中身は node app/server.js）
+
+app/                    kanri 本体（Node.js だけで動く。追加インストール不要）
+  server.js             HTTP サーバーと JSON API
+  lib/store.js          台帳（data/apps.json）の読み書き・自動バックアップ
+  lib/manifest.js       各アプリのフォルダの kanri.json の読み書き
+  lib/history.js        変更履歴（data/history.jsonl）
+  lib/issues.js         「要対応」の判定
+  lib/csv.js            台帳の CSV 出力
+  lib/gitops.js         取り込み・新規作成・保存（コミットと送信）の git 操作
+  lib/templates.js      新しく作るときのひな形（CLAUDE.md など）
+  lib/runner.js         子プロセスの起動・停止・ログ保持
+  lib/git.js            ブランチ・最終コミット・未送信コミットの取得（30秒キャッシュ）
+  lib/scan.js           フォルダ走査と起動コマンドの推測
+  public/               画面（素の HTML / CSS / JavaScript）
+
+mac/                    Mac アプリ関係
+  main.swift            Mac アプリ本体（専用ウインドウで画面を表示する）
+  install-mac.sh        kanri.app を組み立てる
+  launch.sh             サーバーの起動。node を探し、起動済みなら何もしない
+  make-icon.js          アイコンを生成（zlib だけで PNG を書き出す）
+  build/                組み立て時の作業場所（git 管理外）
+
+data/                   台帳・履歴・バックアップ（中身は git 管理外）
 ```
 
 ### API

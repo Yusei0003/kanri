@@ -88,14 +88,14 @@ https://nodejs.org/ja から LTS 版をインストールしてから、
   exit 1
 }
 
-[ -f "${APP_DIR}/server.js" ] || {
+[ -f "${APP_DIR}/app/server.js" ] || {
   notify_error "kanri のファイルが見つかりません" \
-"次の場所を見に行きましたが、server.js がありませんでした。
+"次の場所を見に行きましたが、app/server.js がありませんでした。
 
 ${APP_DIR}
 
 kanri のフォルダを移動した場合は、
-scripts/install-mac.sh をもう一度実行してください。"
+直下の「kanriを更新.command」をもう一度実行してください。"
   exit 1
 }
 
@@ -104,7 +104,7 @@ mkdir -p "$LOG_DIR"
 printf '\n===== %s に起動 =====\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_FILE"
 
 # ブラウザはこのスクリプトが開くので、サーバー側では開かせない
-KANRI_NO_OPEN=1 PORT="$PORT" nohup "$NODE_BIN" "${APP_DIR}/server.js" >> "$LOG_FILE" 2>&1 &
+KANRI_NO_OPEN=1 PORT="$PORT" nohup "$NODE_BIN" "${APP_DIR}/app/server.js" >> "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
 # 起動を待つ（最大約20秒）
