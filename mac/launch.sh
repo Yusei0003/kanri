@@ -38,31 +38,12 @@ open_browser() {
 }
 
 # --- node を探す ---------------------------------------------------
-find_node() {
-  if command -v node > /dev/null 2>&1; then
-    command -v node
-    return 0
-  fi
-  # Homebrew / 公式インストーラ / MacPorts / Volta の標準的な場所
-  for candidate in \
-    /opt/homebrew/bin/node \
-    /usr/local/bin/node \
-    /usr/bin/node \
-    /opt/local/bin/node \
-    "$HOME/.volta/bin/node" \
-    "$HOME/.local/bin/node"
-  do
-    [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
-  done
-  # nvm や fnm は複数バージョンが並ぶので、名前順で最後のものを使う
-  for dir in "$HOME/.nvm/versions/node" "$HOME/.local/share/fnm/node-versions" "$HOME/Library/Application Support/fnm/node-versions"; do
-    [ -d "$dir" ] || continue
-    found=$(ls -1 "$dir" 2>/dev/null | sort -V | tail -1)
-    [ -n "$found" ] && [ -x "$dir/$found/bin/node" ] && { printf '%s\n' "$dir/$found/bin/node"; return 0; }
-    [ -n "$found" ] && [ -x "$dir/$found/installation/bin/node" ] && { printf '%s\n' "$dir/$found/installation/bin/node"; return 0; }
-  done
-  return 1
-}
+# shellcheck source=find-node.sh
+if [ -f "${APP_DIR}/mac/find-node.sh" ]; then
+  . "${APP_DIR}/mac/find-node.sh"
+else
+  find_node() { command -v node; }
+fi
 
 # --- すでに起動しているか --------------------------------------------
 health() {

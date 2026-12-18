@@ -18,10 +18,20 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 1
 fi
 
-command -v node > /dev/null 2>&1 || {
-  printf 'Node.js が見つかりません。https://nodejs.org/ja から LTS 版を入れてください。\n' >&2
+# shellcheck source=find-node.sh
+. "${APP_DIR}/mac/find-node.sh"
+NODE_BIN=$(find_node) || {
+  printf '%s\n' \
+    'Node.js が見つかりませんでした（kanri を動かすのに必要です）。' \
+    '' \
+    '  1. https://nodejs.org/ja を開き、「LTS」と書かれた方の macOS インストーラをダウンロード' \
+    '  2. ダウンロードした .pkg を開いて、案内どおりにインストール' \
+    '  3. ターミナルを一度閉じて開き直し、もう一度「kanriを更新.command」を実行' \
+    '' \
+    'すでに入れているはずなのに出る場合は、ターミナルで  which node  を実行した結果を Claude に見せてください。' >&2
   exit 1
 }
+printf 'Node.js: %s（%s）\n' "$NODE_BIN" "$("$NODE_BIN" -v 2>/dev/null)"
 
 [ -d "$DEST_DIR" ] || {
   printf '置き場所が見つかりません: %s\n' "$DEST_DIR" >&2
@@ -33,7 +43,7 @@ printf 'アイコンの作成先: %s\n\n' "$BUNDLE"
 
 # --- アイコン --------------------------------------------------------
 ICON_DIR="${APP_DIR}/mac/build"
-node "${APP_DIR}/mac/make-icon.js" "$ICON_DIR"
+"$NODE_BIN" "${APP_DIR}/mac/make-icon.js" "$ICON_DIR"
 
 # --- バンドルを組み立てる ---------------------------------------------
 rm -rf "$BUNDLE"

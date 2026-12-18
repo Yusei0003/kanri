@@ -285,7 +285,8 @@ app/                    kanri 本体（Node.js だけで動く。追加インス
 mac/                    Mac アプリ関係
   main.swift            Mac アプリ本体（専用ウインドウで画面を表示する）
   install-mac.sh        kanri.app を組み立てる
-  launch.sh             サーバーの起動。node を探し、起動済みなら何もしない
+  launch.sh             サーバーの起動。起動済みなら何もしない
+  find-node.sh          node を探す（Homebrew・nvm・公式インストーラなどの場所を順に見る）
   make-icon.js          アイコンを生成（zlib だけで PNG を書き出す）
   build/                組み立て時の作業場所（git 管理外）
 
