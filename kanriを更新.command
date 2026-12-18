@@ -9,10 +9,15 @@ finish() {
   exit "$1"
 }
 
-printf '== 最新版を取り込みます ==\n'
-if ! git pull --ff-only; then
-  printf '\n最新版を取り込めませんでした。上のメッセージを Claude に見せてください。\n'
-  finish 1
+if [ -d .git ]; then
+  printf '== 最新版を取り込みます ==\n'
+  if ! git pull --ff-only; then
+    printf '\n最新版を取り込めませんでした。上のメッセージを Claude に見せてください。\n'
+    finish 1
+  fi
+else
+  printf '※ このフォルダは ZIP でダウンロードしたもののため、最新版の取り込みは行いません。\n'
+  printf '   今後も更新したいときは、git clone で取り込み直してください（README 参照）。\n'
 fi
 
 # /Applications に書けない（管理者でない）ときは、自分用のアプリケーションフォルダに作る
