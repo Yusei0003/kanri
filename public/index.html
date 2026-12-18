@@ -19,6 +19,7 @@
   <div class="topbar-actions">
     <button class="btn" id="btn-settings" title="監視フォルダを設定すると、新しいアプリを自動で見つけて登録します">監視フォルダ</button>
     <button class="btn" id="btn-scan">フォルダをスキャン</button>
+    <a class="btn" id="btn-export" href="/api/export.csv" title="台帳を Excel で開ける CSV で保存します">台帳を出力</a>
     <button class="btn btn-primary" id="btn-new">＋ アプリを登録</button>
     <button class="btn" id="btn-quit" title="kanri のサーバーを終了します">終了</button>
   </div>
@@ -26,9 +27,25 @@
 
 <section class="stats" id="stats"></section>
 
+<!-- 要対応：直したほうがいいものを一か所に集める -->
+<details class="issues" id="issues" open hidden>
+  <summary><span class="issues-title">要対応</span> <span class="hint" id="issues-count"></span></summary>
+  <ul class="issues-list" id="issues-list"></ul>
+</details>
+
 <section class="toolbar">
-  <input type="search" id="search" class="input" placeholder="名前・説明・タグで絞り込み">
+  <input type="search" id="search" class="input" placeholder="名前・説明・分類・タグで絞り込み">
   <div class="chips" id="status-filters"></div>
+  <span class="spacer"></span>
+  <label class="toggle" for="sort">並び順
+    <select id="sort" class="input input-sm">
+      <option value="name">名前</option>
+      <option value="recent-used">最近起動した順</option>
+      <option value="recent-updated">最近更新した順</option>
+      <option value="commit">最近コミットした順</option>
+    </select>
+  </label>
+  <label class="toggle"><input type="checkbox" id="group-by-category" checked> 分類ごと</label>
   <label class="toggle"><input type="checkbox" id="hide-archived" checked> 凍結を隠す</label>
 </section>
 
@@ -43,6 +60,9 @@
       <input class="input" id="f-name" name="name" required placeholder="例: 例規検索ツール"></div>
     <div class="field"><label for="f-description">説明・用途</label>
       <textarea class="input" id="f-description" name="description" rows="2" placeholder="何のために作ったか。半年後の自分への申し送り"></textarea></div>
+    <div class="field"><label for="f-category">分類 <span class="hint">一覧でこの分類ごとにまとめて表示します</span></label>
+      <input class="input" id="f-category" name="category" list="category-options" placeholder="例: 給与・福利厚生">
+      <datalist id="category-options"></datalist></div>
     <div class="field"><label for="f-repoPath">ローカルフォルダのパス</label>
       <div class="row-inline">
         <input class="input mono" id="f-repoPath" name="repoPath" placeholder="C:\\Users\\you\\projects\\myapp">
@@ -57,12 +77,31 @@
       <div class="field"><label for="f-status">ステータス</label>
         <select class="input" id="f-status" name="status"></select></div>
     </div>
-    <div class="field"><label for="f-url">開くURL <span class="hint">未入力ならポートから自動生成</span></label>
-      <input class="input" id="f-url" name="url" placeholder="http://localhost:3000"></div>
+    <div class="field"><label for="f-url">開くURL <span class="hint">未入力ならポートから自動生成。index.html のようにフォルダ内のファイル名でも可</span></label>
+      <input class="input" id="f-url" name="url" placeholder="http://localhost:3000 または index.html"></div>
     <div class="field"><label for="f-github">GitHub URL</label>
       <input class="input" id="f-github" name="github" placeholder="https://github.com/user/repo"></div>
     <div class="field"><label for="f-tags">タグ <span class="hint">カンマ区切り</span></label>
       <input class="input" id="f-tags" name="tags" placeholder="業務改善, 試作"></div>
+    <details class="ledger" id="ledger-fields">
+      <summary>台帳情報 <span class="hint">任意・「台帳を出力」の CSV に載ります</span></summary>
+      <div class="row">
+        <div class="field"><label for="f-business">対象業務</label>
+          <input class="input" id="f-business" name="business" placeholder="例: 扶養認定の確認調査"></div>
+        <div class="field"><label for="f-users">利用者</label>
+          <input class="input" id="f-users" name="users" placeholder="例: 総務課 職員係"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label for="f-personalInfo">個人情報</label>
+          <select class="input" id="f-personalInfo" name="personalInfo">
+            <option value="unknown">未確認</option>
+            <option value="yes">扱う</option>
+            <option value="no">扱わない</option>
+          </select></div>
+        <div class="field"><label for="f-dataLocation">データの保存先</label>
+          <input class="input" id="f-dataLocation" name="dataLocation" placeholder="例: この Mac のブラウザ内のみ"></div>
+      </div>
+    </details>
     <div class="dialog-actions">
       <button type="button" class="btn btn-danger" id="btn-delete" hidden>削除</button>
       <span class="spacer"></span>
@@ -121,6 +160,7 @@
     <button class="tab is-active" data-tab="todos">TODO</button>
     <button class="tab" data-tab="notes">メモ</button>
     <button class="tab" data-tab="logs">起動ログ</button>
+    <button class="tab" data-tab="history">変更履歴</button>
   </nav>
   <div class="tab-panel" data-panel="todos">
     <form id="todo-form" class="row-inline">
@@ -140,6 +180,10 @@
       <label class="toggle"><input type="checkbox" id="log-follow" checked> 自動更新</label>
     </div>
     <pre id="log-view" class="log-view"></pre>
+  </div>
+  <div class="tab-panel" data-panel="history" hidden>
+    <p class="hint">設定の変更を新しい順に表示します（メモ・TODO は除く）。「元に戻す」で変更前の値に戻せます。</p>
+    <ul id="history-list" class="history-list"></ul>
   </div>
 </aside>
 

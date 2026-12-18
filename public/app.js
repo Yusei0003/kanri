@@ -8,20 +8,80 @@ const STATUS_LABELS = {
   archived: '凍結',
 };
 
+// 変更履歴に出す項目名
+const FIELD_LABELS = {
+  name: 'アプリ名',
+  description: '説明・用途',
+  category: '分類',
+  repoPath: 'フォルダ',
+  startCommand: '起動コマンド',
+  port: 'ポート',
+  url: '開くURL',
+  github: 'GitHub URL',
+  status: 'ステータス',
+  tags: 'タグ',
+  business: '対象業務',
+  users: '利用者',
+  personalInfo: '個人情報',
+  dataLocation: 'データの保存先',
+  autoDetected: '自動検出（未確認）',
+};
+const PERSONAL_INFO_LABELS = { unknown: '未確認', yes: '扱う', no: '扱わない' };
+const SOURCE_LABELS = {
+  ui: '画面から',
+  'auto-scan': '自動検出',
+  scan: 'スキャン登録',
+  'kanri.json': 'kanri.json から',
+  system: 'kanri',
+};
+const UNCATEGORIZED = '未分類';
+
+// 並び順・分類表示・閉じたグループはブラウザに覚えておく（無くても動く）
+const prefs = (() => {
+  try {
+    return JSON.parse(localStorage.getItem('kanri.prefs') || '{}');
+  } catch {
+    return {};
+  }
+})();
+function savePrefs() {
+  try {
+    localStorage.setItem('kanri.prefs', JSON.stringify({
+      sort: state.sort,
+      groupByCategory: state.groupByCategory,
+      collapsed: [...state.collapsed],
+      issuesOpen: state.issuesOpen,
+    }));
+  } catch { /* 保存できなくても困らない */ }
+}
+
 const state = {
   apps: [],
   search: '',
   statusFilter: null,
   hideArchived: true,
+  sort: prefs.sort || 'name',
+  groupByCategory: prefs.groupByCategory ?? true,
+  collapsed: new Set(prefs.collapsed || []),
+  issuesOpen: prefs.issuesOpen ?? true,
+  showInfoIssues: false,
   detailId: null,
   detailTab: 'todos',
   editingId: null,
+  editingOriginal: null,
   scanFound: [],
 };
 
 const $ = (sel) => document.querySelector(sel);
 const el = (tag, props = {}, children = []) => {
-  const node = Object.assign(document.createElement(tag), props);
+  const { dataset, ...rest } = props;
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(rest)) {
+    // aria-* は属性として付けないと効かない
+    if (key.startsWith('aria-')) node.setAttribute(key, value);
+    else node[key] = value;
+  }
+  Object.assign(node.dataset, dataset || {});
   for (const child of [].concat(children)) {
     if (child != null) node.append(child);
   }
@@ -74,9 +134,27 @@ function matchesFilter(app) {
   if (state.statusFilter && app.status !== state.statusFilter) return false;
   const q = state.search.trim().toLowerCase();
   if (!q) return true;
-  return [app.name, app.description, app.repoPath, ...(app.tags || [])]
+  return [app.name, app.description, app.category, app.business, app.users, app.repoPath, ...(app.tags || [])]
     .join(' ').toLowerCase().includes(q);
 }
+
+// 直したほうがいいもの（info＝確認だけ、は数えない）
+const actionableIssues = (app) => (app.issues || []).filter((i) => i.level !== 'info');
+
+const time = (iso) => (iso ? new Date(iso).getTime() || 0 : 0);
+const SORTERS = {
+  name: (a, b) => a.name.localeCompare(b.name, 'ja'),
+  'recent-used': (a, b) => time(b.lastStartedAt) - time(a.lastStartedAt),
+  'recent-updated': (a, b) => time(b.updatedAt) - time(a.updatedAt),
+  commit: (a, b) => time(b.git?.lastCommit?.date) - time(a.git?.lastCommit?.date),
+};
+function sortApps(apps) {
+  const primary = SORTERS[state.sort] || SORTERS.name;
+  return [...apps].sort((a, b) => primary(a, b) || SORTERS.name(a, b));
+}
+
+const categories = () => [...new Set(state.apps.map((a) => a.category).filter(Boolean))]
+  .sort((a, b) => a.localeCompare(b, 'ja'));
 
 // ---------- 描画 ----------
 function renderStats() {
@@ -85,6 +163,7 @@ function renderStats() {
     running: state.apps.filter((a) => a.runtime?.running).length,
     production: state.apps.filter((a) => a.status === 'production').length,
     developing: state.apps.filter((a) => a.status === 'developing').length,
+    issues: state.apps.filter((a) => actionableIssues(a).length).length,
     todos: state.apps.reduce((n, a) => n + (a.todos || []).filter((t) => !t.done).length, 0),
   };
   const items = [
@@ -92,13 +171,60 @@ function renderStats() {
     ['起動中', counts.running],
     ['運用中', counts.production],
     ['開発中', counts.developing],
+    ['要対応', counts.issues, counts.issues ? 'stat-alert' : ''],
     ['未完了TODO', counts.todos],
   ];
-  $('#stats').replaceChildren(...items.map(([label, value]) =>
-    el('div', { className: 'stat' }, [
+  $('#stats').replaceChildren(...items.map(([label, value, extra]) =>
+    el('div', { className: `stat ${extra || ''}` }, [
       el('div', { className: 'stat-value', textContent: String(value) }),
       el('div', { className: 'stat-label', textContent: label }),
     ])));
+}
+
+// 要対応のボタン（どこを開けば直せるか）
+function issueActionButton(app, issue) {
+  const labels = { edit: '編集', logs: 'ログを見る', reveal: 'フォルダを開く' };
+  if (!issue.action || !labels[issue.action]) return null;
+  return el('button', {
+    className: 'btn btn-sm',
+    textContent: labels[issue.action],
+    onclick: guard(async () => {
+      if (issue.action === 'edit') openEdit(app);
+      if (issue.action === 'logs') { state.detailTab = 'logs'; openDetail(app.id); }
+      if (issue.action === 'reveal') await api(`/apps/${app.id}/reveal`, { method: 'POST' });
+    }),
+  });
+}
+
+// 「確認のみ（info）」は数が多くなりがちなので、ふだんは直すべきもの（error/warn）だけ出す
+function renderIssues() {
+  const box = $('#issues');
+  const withAny = sortApps(state.apps.filter((a) => (a.issues || []).length));
+  const actionable = withAny.filter((a) => actionableIssues(a).length);
+  const infoCount = withAny.reduce((n, a) => n + a.issues.filter((i) => i.level === 'info').length, 0);
+  box.hidden = withAny.length === 0;
+  if (!withAny.length) return;
+
+  $('#issues-count').textContent = actionable.length ? `${actionable.length}件のアプリ` : '直すべきものはありません';
+  const visibleApps = state.showInfoIssues ? [...actionable, ...withAny.filter((a) => !actionableIssues(a).length)] : actionable;
+  const items = visibleApps.map((app) => el('li', { className: 'issue-app' }, [
+    el('button', { className: 'issue-app-name', textContent: app.name, onclick: () => openDetail(app.id) }),
+    el('ul', {}, app.issues
+      .filter((issue) => state.showInfoIssues || issue.level !== 'info')
+      .map((issue) => el('li', { className: `issue issue-${issue.level}` }, [
+        el('span', { className: 'issue-mark', textContent: { error: '●', warn: '▲', info: 'ⓘ' }[issue.level] }),
+        el('span', { className: 'issue-text', textContent: issue.message }),
+        issueActionButton(app, issue),
+      ]))),
+  ]));
+  if (infoCount) {
+    items.push(el('li', { className: 'issue-more' }, [el('button', {
+      className: 'btn btn-sm',
+      textContent: state.showInfoIssues ? '確認のみの項目を隠す' : `確認のみの項目も表示（${infoCount}件）`,
+      onclick: () => { state.showInfoIssues = !state.showInfoIssues; renderIssues(); },
+    })]));
+  }
+  $('#issues-list').replaceChildren(...items);
 }
 
 function renderStatusFilters() {
@@ -139,26 +265,38 @@ function renderRow(app) {
     const label = isFile ? `📄 ${decodeURIComponent(app.effectiveUrl.split('/').pop())}` : app.effectiveUrl;
     meta.push(el('span', { textContent: label, title: isFile ? app.effectiveUrl : '' }));
   }
+  if (!state.groupByCategory && app.category) {
+    meta.push(el('span', { className: 'tag tag-category', textContent: app.category }));
+  }
   if (app.tags?.length) {
     meta.push(el('span', { className: 'tags' },
       app.tags.map((t) => el('span', { className: 'tag', textContent: t }))));
   }
 
+  const actionable = actionableIssues(app);
+  const worst = actionable.some((i) => i.level === 'error') ? 'error' : 'warn';
+
   const actions = [];
-  actions.push(el('button', {
-    className: running ? 'btn btn-sm' : 'btn btn-sm btn-primary',
-    textContent: running ? '■ 停止' : '▶ 起動',
-    disabled: !running && !app.startCommand,
-    title: app.startCommand || '起動コマンドが未設定です',
-    onclick: guard(async () => {
-      await api(`/apps/${app.id}/${running ? 'stop' : 'start'}`, { method: 'POST' });
-      toast(running ? `${app.name} を停止しました` : `${app.name} を起動しました`);
-      await refresh();
-    }),
-  }));
+  // HTML を開くだけのアプリには「起動」が要らない。押せない起動ボタンを出すと迷うので、「開く」を主役にする。
+  const openOnly = !app.startCommand && !running && Boolean(app.effectiveUrl);
+  if (!openOnly) {
+    actions.push(el('button', {
+      className: running ? 'btn btn-sm' : 'btn btn-sm btn-primary',
+      textContent: running ? '■ 停止' : '▶ 起動',
+      disabled: !running && !app.startCommand,
+      title: app.startCommand || '起動コマンドが未設定です（編集から設定できます）',
+      onclick: guard(async () => {
+        await api(`/apps/${app.id}/${running ? 'stop' : 'start'}`, { method: 'POST' });
+        toast(running ? `${app.name} を停止しました` : `${app.name} を起動しました`);
+        await refresh();
+      }),
+    }));
+  }
   if (app.effectiveUrl) {
     actions.push(el('button', {
-      className: 'btn btn-sm', textContent: '開く',
+      className: openOnly ? 'btn btn-sm btn-primary' : 'btn btn-sm',
+      textContent: openOnly ? '↗ 開く' : '開く',
+      title: openOnly ? 'サーバーの起動は不要です。ブラウザで直接開きます' : app.effectiveUrl,
       onclick: guard(async () => { await api(`/apps/${app.id}/open`, { method: 'POST' }); }),
     }));
   }
@@ -194,7 +332,16 @@ function renderRow(app) {
   }));
   actions.push(el('button', { className: 'btn btn-sm', textContent: '編集', onclick: () => openEdit(app) }));
 
-  return el('article', { className: `app-row${running ? ' is-running' : ''}` }, [
+  const pin = el('button', {
+    className: `pin${app.pinned ? ' is-pinned' : ''}`,
+    textContent: app.pinned ? '★' : '☆',
+    title: app.pinned ? 'お気に入りから外す' : 'お気に入りにする（一覧の一番上に出ます）',
+    'aria-label': app.pinned ? 'お気に入りから外す' : 'お気に入りにする',
+    onclick: guard(async () => { await saveApp(app.id, { pinned: !app.pinned }); }),
+  });
+
+  return el('article', { className: `app-row${running ? ' is-running' : ''}`, dataset: { id: app.id } }, [
+    pin,
     el('div', { className: 'row-main' }, [
       el('div', { className: 'row-top' }, [
         running ? el('span', { className: 'dot', title: `PID ${app.runtime.pid}` }) : null,
@@ -202,6 +349,13 @@ function renderRow(app) {
         el('span', { className: `badge badge-${app.status}`, textContent: STATUS_LABELS[app.status] || app.status }),
         app.autoDetected
           ? el('span', { className: 'badge badge-auto', textContent: '自動検出', title: '監視フォルダから kanri が自動で見つけて登録しました' })
+          : null,
+        actionable.length
+          ? el('span', {
+            className: `badge badge-issue badge-issue-${worst}`,
+            textContent: `要対応 ${actionable.length}`,
+            title: actionable.map((i) => i.message).join('\n'),
+          })
           : null,
       ]),
       app.description ? el('p', { className: 'row-desc', title: app.description, textContent: app.description }) : null,
@@ -211,15 +365,65 @@ function renderRow(app) {
   ]);
 }
 
+// お気に入り → 分類ごと（未分類は最後）の順にまとめる
+function groupApps(apps) {
+  const groups = [];
+  const pinned = apps.filter((a) => a.pinned);
+  if (pinned.length) groups.push({ key: '__pinned', title: '★ お気に入り', apps: pinned });
+  const rest = apps.filter((a) => !a.pinned);
+  if (!state.groupByCategory) {
+    if (rest.length) groups.push({ key: '__all', title: pinned.length ? 'そのほか' : null, apps: rest });
+    return groups;
+  }
+  const byCategory = new Map();
+  for (const app of rest) {
+    const key = app.category || UNCATEGORIZED;
+    if (!byCategory.has(key)) byCategory.set(key, []);
+    byCategory.get(key).push(app);
+  }
+  const names = [...byCategory.keys()].filter((k) => k !== UNCATEGORIZED).sort((a, b) => a.localeCompare(b, 'ja'));
+  if (byCategory.has(UNCATEGORIZED)) names.push(UNCATEGORIZED);
+  for (const name of names) groups.push({ key: name, title: name, apps: byCategory.get(name) });
+  return groups;
+}
+
+function renderGroup(group) {
+  const collapsed = group.title && state.collapsed.has(group.key);
+  const issueCount = group.apps.filter((a) => actionableIssues(a).length).length;
+  const header = group.title
+    ? el('button', {
+      className: 'group-head',
+      'aria-expanded': String(!collapsed),
+      onclick: () => {
+        if (state.collapsed.has(group.key)) state.collapsed.delete(group.key);
+        else state.collapsed.add(group.key);
+        savePrefs();
+        render();
+      },
+    }, [
+      el('span', { className: 'group-caret', textContent: collapsed ? '▸' : '▾' }),
+      el('span', { className: 'group-title', textContent: group.title }),
+      el('span', { className: 'group-count', textContent: `${group.apps.length}件` }),
+      issueCount ? el('span', { className: 'group-issues', textContent: `要対応 ${issueCount}` }) : null,
+    ])
+    : null;
+  return el('section', { className: 'group', dataset: { group: group.key } }, [
+    header,
+    collapsed ? null : el('div', { className: 'group-rows' }, group.apps.map(renderRow)),
+  ]);
+}
+
 function render() {
   renderStats();
+  renderIssues();
   renderStatusFilters();
-  const visible = state.apps.filter(matchesFilter);
-  $('#app-list').replaceChildren(...visible.map(renderRow));
+  const visible = sortApps(state.apps.filter(matchesFilter));
+  $('#app-list').replaceChildren(...groupApps(visible).map(renderGroup));
   $('#empty').hidden = state.apps.length > 0;
   if ($('#empty').hidden && visible.length === 0) {
     $('#app-list').replaceChildren(el('p', { className: 'empty', textContent: '条件に合うアプリがありません。' }));
   }
+  $('#category-options').replaceChildren(...categories().map((c) => el('option', { value: c })));
   renderDetail();
 }
 
@@ -266,6 +470,60 @@ function renderDetail() {
   if (document.activeElement !== notes) notes.value = app.notes || '';
 
   if (state.detailTab === 'logs') renderLogs(app);
+  if (state.detailTab === 'history') renderHistory(app).catch((err) => toast(err.message, true));
+}
+
+function formatValue(field, value) {
+  if (value == null || value === '' || (Array.isArray(value) && !value.length)) return '（空）';
+  if (field === 'status') return STATUS_LABELS[value] || value;
+  if (field === 'personalInfo') return PERSONAL_INFO_LABELS[value] || value;
+  if (field === 'autoDetected') return value ? 'はい' : 'いいえ';
+  if (Array.isArray(value)) return value.join('、');
+  if (typeof value === 'string' && value.startsWith('file://')) {
+    try { return decodeURI(value); } catch { return value; }
+  }
+  return String(value);
+}
+
+let historyRenderedFor = null; // 自動更新のたびに一覧を作り直してちらつかないように
+async function renderHistory(app, { force = false } = {}) {
+  const key = `${app.id}:${app.updatedAt}`;
+  if (!force && historyRenderedFor === key) return;
+  historyRenderedFor = key;
+  const { history } = await api(`/apps/${app.id}/history`);
+  const list = $('#history-list');
+  if (!history.length) {
+    list.replaceChildren(el('li', { className: 'hint', textContent: 'まだ変更履歴はありません。' }));
+    return;
+  }
+  const actionLabels = { add: '台帳に登録', remove: '台帳から削除' };
+  list.replaceChildren(...history.map((entry) => el('li', {}, [
+    el('div', { className: 'history-head' }, [
+      el('span', { textContent: new Date(entry.at).toLocaleString('ja-JP') }),
+      el('span', { className: 'tag', textContent: SOURCE_LABELS[entry.source] || entry.source || '' }),
+      actionLabels[entry.action] ? el('span', { textContent: actionLabels[entry.action] }) : null,
+    ]),
+    ...Object.entries(entry.changes || {}).map(([field, [before, after]]) => el('div', { className: 'history-change' }, [
+      el('span', { className: 'history-field', textContent: FIELD_LABELS[field] || field }),
+      el('span', { className: 'history-values' }, [
+        el('del', { textContent: formatValue(field, before) }),
+        ' → ',
+        el('ins', { textContent: formatValue(field, after) }),
+      ]),
+      field in FIELD_LABELS
+        ? el('button', {
+          className: 'btn btn-sm',
+          textContent: '元に戻す',
+          title: `${FIELD_LABELS[field]} を変更前の値に戻します`,
+          onclick: guard(async () => {
+            if (!window.confirm(`「${FIELD_LABELS[field]}」を次の値に戻します。\n${formatValue(field, before)}`)) return;
+            await saveApp(app.id, { [field]: before ?? '' });
+            toast(`${FIELD_LABELS[field]} を元に戻しました`);
+          }),
+        })
+        : null,
+    ])),
+  ])));
 }
 
 async function renderLogs(app) {
@@ -288,19 +546,48 @@ async function saveApp(id, patch) {
 }
 
 // ---------- 登録・編集ダイアログ ----------
+const FORM_FIELDS = [
+  'name', 'description', 'category', 'repoPath', 'startCommand', 'port', 'status', 'url', 'github', 'tags',
+  'business', 'users', 'personalInfo', 'dataLocation',
+];
+
+function formValuesOf(app) {
+  return {
+    name: app?.name || '',
+    description: app?.description || '',
+    category: app?.category || '',
+    repoPath: app?.repoPath || '',
+    startCommand: app?.startCommand || '',
+    port: app?.port == null ? '' : String(app.port),
+    status: app?.status || 'developing',
+    url: app?.url || '',
+    github: app?.github || '',
+    tags: (app?.tags || []).join(', '),
+    business: app?.business || '',
+    users: app?.users || '',
+    personalInfo: app?.personalInfo || 'unknown',
+    dataLocation: app?.dataLocation || '',
+  };
+}
+
+function readForm() {
+  const form = $('#edit-form');
+  return Object.fromEntries(FORM_FIELDS.map((f) => [f, (f === 'tags' ? $('#f-tags') : form.elements[f]).value]));
+}
+
 function openEdit(app = null) {
   state.editingId = app?.id || null;
   $('#edit-title').textContent = app ? 'アプリを編集' : 'アプリを登録';
   const form = $('#edit-form');
-  form.name.value = app?.name || '';
-  form.description.value = app?.description || '';
-  form.repoPath.value = app?.repoPath || '';
-  form.startCommand.value = app?.startCommand || '';
-  form.port.value = app?.port ?? '';
-  form.status.value = app?.status || 'developing';
-  form.url.value = app?.url || '';
-  form.github.value = app?.github || '';
-  $('#f-tags').value = (app?.tags || []).join(', ');
+  const values = formValuesOf(app);
+  for (const field of FORM_FIELDS) {
+    (field === 'tags' ? $('#f-tags') : form.elements[field]).value = values[field];
+  }
+  // 開いた時点の値を覚えておき、保存時は「変えた項目だけ」送る。
+  // ダイアログを開いている間に別の経路で変わった項目を、古い値で上書きしないため。
+  state.editingOriginal = values;
+  // 台帳情報が入っていれば最初から開いておく
+  $('#ledger-fields').open = Boolean(values.business || values.users || values.dataLocation || values.personalInfo !== 'unknown');
   $('#btn-delete').hidden = !app;
   $('#edit-dialog').showModal();
 }
@@ -368,6 +655,12 @@ function wireEvents() {
 
   $('#search').addEventListener('input', (e) => { state.search = e.target.value; render(); });
   $('#hide-archived').addEventListener('change', (e) => { state.hideArchived = e.target.checked; render(); });
+  $('#sort').value = state.sort;
+  $('#sort').addEventListener('change', (e) => { state.sort = e.target.value; savePrefs(); render(); });
+  $('#group-by-category').checked = state.groupByCategory;
+  $('#group-by-category').addEventListener('change', (e) => { state.groupByCategory = e.target.checked; savePrefs(); render(); });
+  $('#issues').open = state.issuesOpen;
+  $('#issues').addEventListener('toggle', (e) => { state.issuesOpen = e.target.open; savePrefs(); });
   $('#btn-new').addEventListener('click', () => openEdit(null));
   $('#btn-quit').addEventListener('click', guard(async () => {
     const running = state.apps.filter((a) => a.runtime?.running).map((a) => a.name);
@@ -381,14 +674,24 @@ function wireEvents() {
 
   $('#edit-form').addEventListener('submit', guard(async (e) => {
     e.preventDefault();
-    const form = e.target;
-    const body = {
-      name: form.name.value, description: form.description.value, repoPath: form.repoPath.value,
-      startCommand: form.startCommand.value, port: form.port.value, status: form.status.value,
-      url: form.url.value, github: form.github.value, tags: $('#f-tags').value,
-    };
-    if (state.editingId) await api(`/apps/${state.editingId}`, { method: 'PATCH', body });
-    else await api('/apps', { method: 'POST', body });
+    const values = readForm();
+    if (state.editingId) {
+      const app = state.apps.find((a) => a.id === state.editingId);
+      const body = {};
+      for (const field of FORM_FIELDS) {
+        if (values[field].trim() !== state.editingOriginal[field].trim()) body[field] = values[field];
+      }
+      // 自動検出されたアプリは、保存した時点で「内容を確認した」とみなす
+      if (app?.autoDetected) body.autoDetected = false;
+      if (!Object.keys(body).length) {
+        $('#edit-dialog').close();
+        toast('変更はありませんでした');
+        return;
+      }
+      await api(`/apps/${state.editingId}`, { method: 'PATCH', body });
+    } else {
+      await api('/apps', { method: 'POST', body: values });
+    }
     $('#edit-dialog').close();
     toast('保存しました');
     await refresh();
@@ -396,7 +699,7 @@ function wireEvents() {
 
   $('#btn-delete').addEventListener('click', guard(async () => {
     const app = state.apps.find((a) => a.id === state.editingId);
-    if (!app || !window.confirm(`「${app.name}」を台帳から削除します。よろしいですか？\n（フォルダやコードは削除されません）`)) return;
+    if (!app || !window.confirm(`「${app.name}」を台帳から削除します。よろしいですか？\n（フォルダやコードは削除されません。監視フォルダの中にあっても、自動では登録し直しません）`)) return;
     await api(`/apps/${app.id}`, { method: 'DELETE' });
     $('#edit-dialog').close();
     if (state.detailId === app.id) state.detailId = null;
@@ -429,12 +732,13 @@ function wireEvents() {
     const repoPath = form.repoPath.value.trim();
     if (!repoPath) return toast('先にフォルダのパスを入力してください', true);
     const info = await api('/probe', { method: 'POST', body: { repoPath } });
-    // すでに入力済みの項目は上書きしない
-    if (!form.name.value.trim()) form.name.value = info.name || '';
-    if (!form.description.value.trim()) form.description.value = info.description || '';
-    if (!form.startCommand.value.trim()) form.startCommand.value = info.startCommand || '';
-    if (!form.url.value.trim()) form.url.value = info.url || '';
-    if (!form.github.value.trim()) form.github.value = info.github || '';
+    // すでに入力済みの項目は上書きしない（フォルダに kanri.json があればその内容が来る）
+    for (const field of ['name', 'description', 'category', 'startCommand', 'url', 'github', 'business', 'users', 'dataLocation']) {
+      if (!form.elements[field].value.trim() && info[field]) form.elements[field].value = info[field];
+    }
+    if (!form.port.value && info.port) form.port.value = info.port;
+    if (form.personalInfo.value === 'unknown' && info.personalInfo) form.personalInfo.value = info.personalInfo;
+    if (!$('#f-tags').value.trim() && info.tags?.length) $('#f-tags').value = info.tags.join(', ');
     toast('フォルダの内容から自動入力しました');
   }));
 

@@ -9,11 +9,23 @@ const { spawn } = require('node:child_process');
 const store = require('./lib/store');
 const runner = require('./lib/runner');
 const git = require('./lib/git');
+const manifest = require('./lib/manifest');
+const issues = require('./lib/issues');
+const history = require('./lib/history');
+const { exportCsv } = require('./lib/csv');
 const { scan, guessStartCommand, guessUrl, guessName, guessDescription } = require('./lib/scan');
 
 const PORT = Number(process.env.PORT) || 7788;
 const HOST = '127.0.0.1'; // 外部からは接続できない
 const PUBLIC_DIR = path.join(__dirname, 'public');
+
+const STATUS_LABELS = {
+  idea: '構想',
+  developing: '開発中',
+  testing: '試験運用',
+  production: '運用中',
+  archived: '凍結',
+};
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -92,9 +104,83 @@ function openExternally(target) {
 
 const appUrl = (app) => app.url || (app.port ? `http://localhost:${app.port}` : '');
 
-async function decorate(app) {
-  return { ...app, runtime: runner.state(app.id), git: await git.info(app.repoPath), effectiveUrl: appUrl(app) };
+// ---------- kanri.json（アプリのフォルダ側の設定）との同期 ----------
+const manifestStates = new Map(); // appId -> { state, error, writeError }
+
+const folderExists = (app) => Boolean(app.repoPath) && fs.existsSync(app.repoPath);
+
+// 台帳の内容を kanri.json に書き出す。フォルダが無い・書けないときは要対応に出す。
+function persistManifest(app) {
+  if (!app || !folderExists(app)) return;
+  const current = manifestStates.get(app.id) || {};
+  if (current.state === 'broken') return; // 壊れたファイルは勝手に上書きしない（直してもらう）
+  try {
+    if (manifest.write(app.repoPath, app)) git.invalidate(app.repoPath);
+    manifestStates.set(app.id, { state: 'ok' });
+  } catch (err) {
+    manifestStates.set(app.id, { ...current, writeError: err.message });
+  }
 }
+
+// kanri.json が台帳と違っていたら（GitHub から取り込んだ、手で直した等）kanri.json を正として取り込む。
+// 無ければ台帳から作る。どちらの場合も最後は台帳と kanri.json が一致した状態になる。
+function syncManifest(app) {
+  if (!folderExists(app)) return app;
+  const read = manifest.read(app.repoPath);
+  if (read.state === 'broken') {
+    manifestStates.set(app.id, { state: 'broken', error: read.error });
+    return app;
+  }
+  manifestStates.set(app.id, { state: read.state });
+  let current = app;
+  if (read.state === 'ok' && !manifest.sameAs(read.data, app, store.normalizeApp)) {
+    current = store.updateApp(app.id, manifest.fromManifest(read.data, app.repoPath), { source: 'kanri.json' });
+  }
+  persistManifest(current);
+  return current;
+}
+
+// 新しく登録するとき、フォルダに kanri.json があればその内容を優先する
+// （別の Mac で作った設定や、台帳を作り直したときの復元になる）。
+function withManifest(input) {
+  if (!input.repoPath || !fs.existsSync(input.repoPath)) return input;
+  const read = manifest.read(input.repoPath);
+  if (read.state !== 'ok') return input;
+  const fromFile = manifest.fromManifest(read.data, input.repoPath);
+  const merged = { ...input };
+  for (const [key, value] of Object.entries(fromFile)) {
+    const given = input[key];
+    const empty = given == null || given === '' || (Array.isArray(given) && given.length === 0);
+    if (empty || input.preferManifest) merged[key] = value;
+  }
+  delete merged.preferManifest;
+  return merged;
+}
+
+// 「開くURL」欄に index.html のようなファイル名や localhost:3000 だけを書いても開けるように直す
+function normalizeUrlInput(body, repoPath) {
+  const url = typeof body.url === 'string' ? body.url.trim() : null;
+  if (!url || /^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return body;
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(url)) return { ...body, url: `http://${url}` };
+  if (repoPath) return { ...body, url: manifest.fromPortableUrl(url, repoPath) };
+  return body;
+}
+
+async function decorate(app) {
+  const gitInfo = await git.info(app.repoPath);
+  const runtime = runner.state(app.id);
+  const manifestState = manifestStates.get(app.id) || {};
+  return {
+    ...app,
+    runtime,
+    git: gitInfo,
+    effectiveUrl: appUrl(app),
+    manifest: manifestState.state || 'unknown',
+    issues: issues.detect(app, { git: gitInfo, runtime, manifest: manifestState }),
+  };
+}
+
+const listDecorated = () => Promise.all(store.listApps().map((a) => syncManifest(a)).map(decorate));
 
 function serveStatic(req, res, urlPath) {
   const rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath).replace(/^\/+/, '');
@@ -133,11 +219,26 @@ async function handleApi(req, res, url) {
 
   if (resource === 'apps' && !id) {
     if (method === 'GET') {
-      return json(res, 200, { apps: await Promise.all(store.listApps().map(decorate)) });
+      return json(res, 200, { apps: await listDecorated() });
     }
     if (method === 'POST') {
-      return json(res, 201, { app: await decorate(store.addApp(await readBody(req))) });
+      const body = await readBody(req);
+      const app = store.addApp(withManifest(normalizeUrlInput(body, body.repoPath)), { source: 'ui' });
+      persistManifest(app);
+      return json(res, 201, { app: await decorate(app) });
     }
+  }
+
+  // 台帳を Excel で開ける CSV として出力する（上司への報告・棚卸し用）
+  if (resource === 'export.csv' && method === 'GET') {
+    const csv = exportCsv(await listDecorated(), { statusLabels: STATUS_LABELS });
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.writeHead(200, {
+      'content-type': 'text/csv; charset=utf-8',
+      'content-disposition': `attachment; filename="kanri-apps-${stamp}.csv"; filename*=UTF-8''${encodeURIComponent(`アプリ台帳-${stamp}.csv`)}`,
+    });
+    res.end(csv);
+    return;
   }
 
   if (resource === 'apps' && id && !action) {
@@ -145,13 +246,18 @@ async function handleApi(req, res, url) {
     if (!app) return json(res, 404, { error: 'アプリが見つかりません' });
     if (method === 'GET') return json(res, 200, { app: await decorate(app) });
     if (method === 'PATCH' || method === 'PUT') {
-      const updated = store.updateApp(id, await readBody(req));
+      const body = await readBody(req);
+      const updated = store.updateApp(id, normalizeUrlInput(body, body.repoPath ?? app.repoPath), { source: 'ui' });
       git.invalidate(updated.repoPath);
+      // フォルダを付け替えた場合は新しいフォルダ側の状態から判定し直す
+      if (updated.repoPath !== app.repoPath) manifestStates.delete(id);
+      persistManifest(updated);
       return json(res, 200, { app: await decorate(updated) });
     }
     if (method === 'DELETE') {
       if (runner.isRunning(id)) runner.stop(id);
-      store.removeApp(id);
+      store.removeApp(id, { source: 'ui' });
+      manifestStates.delete(id);
       return json(res, 200, { ok: true });
     }
   }
@@ -163,7 +269,7 @@ async function handleApi(req, res, url) {
     if (action === 'start' && method === 'POST') {
       const result = runner.start(app);
       if (!result.ok) return json(res, 400, { error: result.error });
-      store.updateApp(id, { lastStartedAt: new Date().toISOString() });
+      store.updateApp(id, { lastStartedAt: new Date().toISOString() }, { source: 'system' });
       return json(res, 200, { ok: true, runtime: runner.state(id) });
     }
     if (action === 'stop' && method === 'POST') {
@@ -187,6 +293,9 @@ async function handleApi(req, res, url) {
       git.invalidate(app.repoPath);
       return json(res, 200, { app: await decorate(app) });
     }
+    if (action === 'history' && method === 'GET') {
+      return json(res, 200, { history: history.list({ appId: id, limit: 100 }) });
+    }
   }
 
   if (resource === 'scan' && method === 'POST') {
@@ -204,13 +313,16 @@ async function handleApi(req, res, url) {
     if (!repoPath) return json(res, 400, { error: 'フォルダを指定してください' });
     if (!fs.existsSync(repoPath)) return json(res, 400, { error: `フォルダが見つかりません: ${repoPath}` });
     const info = await git.info(repoPath, { force: true });
-    return json(res, 200, {
+    // kanri.json があれば推測よりそちらを優先する
+    return json(res, 200, withManifest({
+      repoPath,
+      preferManifest: true,
       name: guessName(repoPath),
       description: guessDescription(repoPath),
       startCommand: guessStartCommand(repoPath),
       url: guessUrl(repoPath),
       github: info.githubUrl || '',
-    });
+    }));
   }
 
   if (resource === 'import' && method === 'POST') {
@@ -220,7 +332,11 @@ async function handleApi(req, res, url) {
     for (const item of items || []) {
       if (!item?.repoPath || known.has(path.resolve(item.repoPath))) continue;
       const info = await git.info(item.repoPath, { force: true });
-      added.push(store.addApp({ ...item, github: info.githubUrl || '', status: 'developing' }));
+      const app = store.addApp(withManifest({
+        ...item, github: info.githubUrl || '', status: 'developing', preferManifest: true,
+      }), { source: 'scan' });
+      persistManifest(app);
+      added.push(app);
       known.add(path.resolve(item.repoPath));
     }
     return json(res, 200, { added: await Promise.all(added.map(decorate)) });
@@ -278,20 +394,24 @@ async function autoScanOnce() {
     if (!fs.existsSync(root)) continue;
     for (const found of scan(root)) {
       const resolved = path.resolve(found.repoPath);
-      if (known.has(resolved)) continue;
+      if (known.has(resolved) || store.isIgnored(resolved)) continue; // 削除したものは復活させない
       known.add(resolved); // 同じスキャン内で二重登録しない
 
       const info = await git.info(found.repoPath, { force: true });
-      store.addApp({
+      // kanri.json があるのは以前 kanri で管理していたアプリ。その設定のまま「確認済み」で戻す。
+      const restored = manifest.read(found.repoPath).state === 'ok';
+      const app = store.addApp(withManifest({
         name: found.name,
         description: found.description || '',
         repoPath: found.repoPath,
         startCommand: found.startCommand,
         url: found.url || '',
         status: 'idea',
-        autoDetected: true,
+        autoDetected: !restored,
         github: info.githubUrl || '',
-      });
+        preferManifest: true,
+      }), { source: restored ? 'kanri.json' : 'auto-scan' });
+      persistManifest(app);
       addedCount++;
     }
   }
