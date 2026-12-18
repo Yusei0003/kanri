@@ -32,8 +32,11 @@ const SOURCE_LABELS = {
   'auto-scan': '自動検出',
   scan: 'スキャン登録',
   'kanri.json': 'kanri.json から',
+  clone: 'GitHub から取り込み',
+  create: '新しく作成',
   system: 'kanri',
 };
+const NO_GITHUB = '__none';
 const UNCATEGORIZED = '未分類';
 
 // 並び順・分類表示・閉じたグループはブラウザに覚えておく（無くても動く）
@@ -67,8 +70,13 @@ const state = {
   showInfoIssues: false,
   detailId: null,
   detailTab: 'todos',
+  accountFilter: '',
+  accounts: [], // 設定の GitHub アカウント
+  scanRoots: [],
+  platform: '',
   editingId: null,
   editingOriginal: null,
+  savingId: null,
   scanFound: [],
 };
 
@@ -132,6 +140,7 @@ function relativeTime(iso) {
 function matchesFilter(app) {
   if (state.hideArchived && app.status === 'archived' && state.statusFilter !== 'archived') return false;
   if (state.statusFilter && app.status !== state.statusFilter) return false;
+  if (state.accountFilter && (app.git?.owner || NO_GITHUB) !== state.accountFilter) return false;
   const q = state.search.trim().toLowerCase();
   if (!q) return true;
   return [app.name, app.description, app.category, app.business, app.users, app.repoPath, ...(app.tags || [])]
@@ -183,7 +192,10 @@ function renderStats() {
 
 // 要対応のボタン（どこを開けば直せるか）
 function issueActionButton(app, issue) {
-  const labels = { edit: '編集', logs: 'ログを見る', reveal: 'フォルダを開く' };
+  const labels = {
+    edit: '編集', logs: 'ログを見る', reveal: 'フォルダを開く', save: '保存する',
+    'fix-identity': 'アカウントに合わせる', 'fix-remote': 'アカウントを設定',
+  };
   if (!issue.action || !labels[issue.action]) return null;
   return el('button', {
     className: 'btn btn-sm',
@@ -192,6 +204,14 @@ function issueActionButton(app, issue) {
       if (issue.action === 'edit') openEdit(app);
       if (issue.action === 'logs') { state.detailTab = 'logs'; openDetail(app.id); }
       if (issue.action === 'reveal') await api(`/apps/${app.id}/reveal`, { method: 'POST' });
+      if (issue.action === 'save') await openSave(app);
+      if (issue.action === 'fix-identity' || issue.action === 'fix-remote') {
+        await api(`/apps/${app.id}/${issue.action}`, { method: 'POST' });
+        toast(issue.action === 'fix-identity'
+          ? `${app.name} のコミットする人を @${app.git?.owner} の設定に合わせました`
+          : `${app.name} は @${app.git?.owner} でログインして送るようにしました`);
+        await refresh();
+      }
     }),
   });
 }
@@ -253,6 +273,7 @@ function renderRow(app) {
 
   const meta = [];
   if (git.isRepo) {
+    if (git.owner) meta.push(el('span', { className: 'owner', textContent: `@${git.owner}`, title: 'GitHub のアカウント（リポジトリの持ち主）' }));
     meta.push(el('span', {}, [el('code', { className: 'mono', textContent: git.branch || '?' })]));
     if (git.lastCommit) meta.push(el('span', { textContent: `最終コミット ${relativeTime(git.lastCommit.date)}` }));
     if (git.dirtyCount > 0) meta.push(el('span', { textContent: `未コミット ${git.dirtyCount}件` }));
@@ -300,23 +321,27 @@ function renderRow(app) {
       onclick: guard(async () => { await api(`/apps/${app.id}/open`, { method: 'POST' }); }),
     }));
   }
+  // kanri.json だけの未コミットでは出さない（初回は全アプリが該当してうるさいため。要対応の「確認のみ」から保存できる）
+  const onlyManifest = git.dirtyCount === 1 && git.dirtyFiles?.[0] === 'kanri.json';
+  if (git.isRepo && ((git.dirtyCount > 0 && !onlyManifest) || git.unpushed > 0)) {
+    actions.push(el('button', {
+      className: 'btn btn-sm btn-save',
+      textContent: '⬆ 保存',
+      title: git.dirtyCount > 0 ? `未保存の変更 ${git.dirtyCount}件をコミットして GitHub に送ります` : `GitHub に送っていないコミット ${git.unpushed}件を送ります`,
+      onclick: guard(() => openSave(app)),
+    }));
+  }
   if (app.repoPath) {
     actions.push(el('button', {
       className: 'btn btn-sm', textContent: 'フォルダ',
       onclick: guard(async () => { await api(`/apps/${app.id}/reveal`, { method: 'POST' }); }),
     }));
     actions.push(el('button', {
-      className: 'btn btn-sm', textContent: 'claude をコピー',
-      title: `cd "${app.repoPath}" && claude`,
-      onclick: async () => {
-        const command = `cd "${app.repoPath}" && claude`;
-        try {
-          await navigator.clipboard.writeText(command);
-          toast('コマンドをコピーしました');
-        } catch {
-          window.prompt('コピーしてください', command);
-        }
-      },
+      className: 'btn btn-sm', textContent: 'Claude Code',
+      title: state.platform === 'darwin'
+        ? 'ターミナルを開いて、このフォルダで claude を起動します'
+        : `cd "${app.repoPath}" && claude をコピーします`,
+      onclick: guard(() => openClaude(app)),
     }));
   }
   if (app.github || git.githubUrl) {
@@ -413,10 +438,27 @@ function renderGroup(group) {
   ]);
 }
 
+// GitHub アカウントが2つ以上（または GitHub 無しが混在）のときだけ絞り込みを出す
+function renderAccountFilter() {
+  const owners = [...new Set(state.apps.map((a) => a.git?.owner || NO_GITHUB))]
+    .sort((a, b) => (a === NO_GITHUB) - (b === NO_GITHUB) || a.localeCompare(b));
+  const label = $('#account-filter-label');
+  label.hidden = owners.length < 2;
+  if (state.accountFilter && !owners.includes(state.accountFilter)) state.accountFilter = '';
+  const select = $('#account-filter');
+  const count = (o) => state.apps.filter((a) => (a.git?.owner || NO_GITHUB) === o).length;
+  select.replaceChildren(
+    el('option', { value: '', textContent: 'すべて' }),
+    ...owners.map((o) => el('option', { value: o, textContent: `${o === NO_GITHUB ? 'GitHub なし' : `@${o}`}（${count(o)}）` })),
+  );
+  select.value = state.accountFilter;
+}
+
 function render() {
   renderStats();
   renderIssues();
   renderStatusFilters();
+  renderAccountFilter();
   const visible = sortApps(state.apps.filter(matchesFilter));
   $('#app-list').replaceChildren(...groupApps(visible).map(renderGroup));
   $('#empty').hidden = state.apps.length > 0;
@@ -592,18 +634,144 @@ function openEdit(app = null) {
   $('#edit-dialog').showModal();
 }
 
-// ---------- 監視フォルダ（自動検出の設定） ----------
+// ---------- 設定（監視フォルダ・GitHub アカウント） ----------
+async function patchSettings(body) {
+  const { settings } = await api('/settings', { method: 'PATCH', body });
+  applySettings(settings);
+}
+
+function applySettings(settings) {
+  state.scanRoots = settings.scanRoots || [];
+  state.accounts = settings.accounts || [];
+  renderSettingsRoots(state.scanRoots);
+  renderSettingsAccounts(state.accounts);
+}
+
 function renderSettingsRoots(roots) {
   $('#settings-roots').replaceChildren(...roots.map((root) => el('li', {}, [
     el('span', { className: 'mono', textContent: root }),
     el('button', {
       className: 'btn btn-sm', textContent: '削除',
-      onclick: guard(async () => {
-        const { settings } = await api('/settings', { method: 'PATCH', body: { scanRoots: roots.filter((r) => r !== root) } });
-        renderSettingsRoots(settings.scanRoots);
-      }),
+      onclick: guard(() => patchSettings({ scanRoots: roots.filter((r) => r !== root) })),
     }),
   ])));
+}
+
+function renderSettingsAccounts(accounts) {
+  $('#settings-accounts').replaceChildren(...accounts.map((account) => el('li', {}, [
+    el('span', {}, [
+      el('b', { className: 'mono', textContent: `@${account.login}` }),
+      ` → ${account.name} <${account.email}>`,
+    ]),
+    el('button', {
+      className: 'btn btn-sm', textContent: '削除',
+      onclick: guard(() => patchSettings({ accounts: accounts.filter((a) => a.login !== account.login) })),
+    }),
+  ])));
+}
+
+// 置き場所（監視フォルダ）とアカウントの選択肢を作る
+function fillRootSelect(select) {
+  select.replaceChildren(...state.scanRoots.map((r) => el('option', { value: r, textContent: r })));
+}
+function fillAccountSelect(select) {
+  select.replaceChildren(
+    el('option', { value: '', textContent: state.accounts.length ? '指定しない（ふだんの設定）' : '（設定で登録できます）' }),
+    ...state.accounts.map((a) => el('option', { value: a.login, textContent: `@${a.login}` })),
+  );
+}
+
+async function loadSettings() {
+  const { settings } = await api('/settings');
+  applySettings(settings);
+}
+
+function requireRoots() {
+  if (state.scanRoots.length) return true;
+  toast('先に「設定」で監視フォルダ（アプリの置き場所）を登録してください', true);
+  $('#btn-settings').click();
+  return false;
+}
+
+// ---------- 新しく作る ----------
+async function openCreate() {
+  await loadSettings();
+  if (!requireRoots()) return;
+  const form = $('#create-form');
+  form.reset();
+  fillRootSelect($('#c-root'));
+  fillAccountSelect($('#c-account'));
+  $('#c-open-claude-label').hidden = state.platform !== 'darwin';
+  $('#create-dialog').showModal();
+  $('#c-name').focus();
+}
+
+// ---------- GitHub から取り込む ----------
+async function openClone() {
+  await loadSettings();
+  if (!requireRoots()) return;
+  $('#clone-form').reset();
+  fillRootSelect($('#g-root'));
+  $('#clone-result').hidden = true;
+  $('#g-account-hint').textContent = '';
+  $('#btn-run-clone').disabled = false;
+  $('#clone-dialog').showModal();
+  $('#g-url').focus();
+}
+
+function updateCloneHint() {
+  const m = $('#g-url').value.trim().match(/github\.com[:/]([A-Za-z0-9-]+)\/|^([A-Za-z0-9-]+)\/[^/]+$/);
+  const owner = m && (m[1] || m[2]);
+  const account = owner && state.accounts.find((a) => a.login.toLowerCase() === owner.toLowerCase());
+  $('#g-account-hint').textContent = !owner ? ''
+    : account ? `@${account.login} のアカウントで取り込み、コミットする人を「${account.name} <${account.email}>」にします。`
+      : `@${owner} は設定の GitHub アカウントにありません。公開リポジトリならそのまま取り込めます。`;
+}
+
+// ---------- 保存（コミット＋GitHub へ送る） ----------
+async function openSave(app) {
+  const info = await api(`/apps/${app.id}/changes`);
+  state.savingId = app.id;
+  $('#save-title').textContent = `${app.name} を保存`;
+  const files = info.files;
+  $('#save-summary').textContent = files.length
+    ? `次の ${files.length}件の変更を記録${info.remote ? 'して、GitHub に送ります' : 'します（GitHub が未登録なので、この Mac の中だけ）'}。`
+    : info.unpushed ? `記録済みで GitHub に送っていないコミットが ${info.unpushed}件あります。` : '変更はありません。';
+  const stateLabel = (st) => ({ '??': '新規', M: '変更', A: '追加', D: '削除', R: '名前変更' }[st] || st);
+  $('#save-files').replaceChildren(...files.slice(0, 50).map((f) => el('li', {}, [
+    el('span', { className: 'file-state', textContent: stateLabel(f.state) }), f.file,
+  ])));
+  if (files.length > 50) $('#save-files').append(el('li', { textContent: `…ほか ${files.length - 50}件` }));
+  $('#s-message').value = '';
+  $('#s-message').closest('.field').hidden = !files.length;
+  const id = info.identity;
+  $('#save-identity').textContent = files.length
+    ? (id.name || id.email
+      ? `コミットする人: ${id.name} <${id.email}>${id.from === 'account' ? `（@${info.owner} の設定）` : ''}`
+      : 'コミットする人が未設定です。「設定 → GitHub アカウント」で登録してください。')
+    : '';
+  $('#s-push').checked = Boolean(info.remote);
+  $('#s-push-label').hidden = !info.remote;
+  $('#save-result').hidden = true;
+  $('#btn-run-save').disabled = !files.length && !info.unpushed;
+  $('#save-dialog').showModal();
+  if (files.length) $('#s-message').focus();
+}
+
+// ---------- Claude Code で開く ----------
+async function openClaude(app) {
+  try {
+    await api(`/apps/${app.id}/claude`, { method: 'POST' });
+    toast('ターミナルで Claude Code を開きました');
+  } catch {
+    const command = `cd "${app.repoPath}" && claude`;
+    try {
+      await navigator.clipboard.writeText(command);
+      toast('ターミナルに貼り付けて実行してください（コマンドをコピーしました）');
+    } catch {
+      window.prompt('ターミナルで実行してください', command);
+    }
+  }
 }
 
 // ---------- スキャン ----------
@@ -655,6 +823,7 @@ function wireEvents() {
 
   $('#search').addEventListener('input', (e) => { state.search = e.target.value; render(); });
   $('#hide-archived').addEventListener('change', (e) => { state.hideArchived = e.target.checked; render(); });
+  $('#account-filter').addEventListener('change', (e) => { state.accountFilter = e.target.value; render(); });
   $('#sort').value = state.sort;
   $('#sort').addEventListener('change', (e) => { state.sort = e.target.value; savePrefs(); render(); });
   $('#group-by-category').checked = state.groupByCategory;
@@ -708,10 +877,100 @@ function wireEvents() {
   }));
 
   $('#btn-settings').addEventListener('click', guard(async () => {
-    const { settings } = await api('/settings');
-    renderSettingsRoots(settings.scanRoots || []);
-    $('#settings-dialog').showModal();
+    await loadSettings();
+    if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
     $('#settings-new-root').focus();
+  }));
+  $('#account-form').addEventListener('submit', guard(async (e) => {
+    e.preventDefault();
+    const account = {
+      login: $('#account-login').value.trim().replace(/^@/, ''),
+      name: $('#account-name').value.trim(),
+      email: $('#account-email').value.trim(),
+    };
+    if (!/^[A-Za-z0-9-]+$/.test(account.login)) return toast('アカウント名は英数字とハイフンだけです', true);
+    await patchSettings({ accounts: [...state.accounts.filter((a) => a.login.toLowerCase() !== account.login.toLowerCase()), account] });
+    e.target.reset();
+    toast(`@${account.login} を登録しました`);
+    await refresh();
+  }));
+
+  // 取り込むメニュー：選んだら閉じる。外側をクリックしても閉じる。
+  for (const item of document.querySelectorAll('#add-menu .menu-item')) {
+    item.addEventListener('click', () => { $('#add-menu').open = false; });
+  }
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#add-menu')) $('#add-menu').open = false;
+  });
+  for (const button of document.querySelectorAll('[data-close]')) {
+    button.addEventListener('click', () => button.closest('dialog').close());
+  }
+
+  $('#btn-create').addEventListener('click', guard(openCreate));
+  $('#c-name').addEventListener('input', (e) => { $('#c-folder').placeholder = e.target.value.trim(); });
+  $('#create-form').addEventListener('submit', guard(async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const { app } = await api('/create', {
+      method: 'POST',
+      body: {
+        name: form.elements.name.value, description: form.elements.description.value,
+        category: form.elements.category.value, folder: form.elements.folder.value,
+        root: form.elements.root.value, account: form.elements.account.value,
+        kind: form.elements.kind.value,
+        openClaude: state.platform === 'darwin' && $('#c-open-claude').checked,
+      },
+    });
+    $('#create-dialog').close();
+    toast(`「${app.name}」を作りました: ${app.repoPath}`);
+    await refresh();
+  }));
+
+  $('#btn-clone').addEventListener('click', guard(openClone));
+  $('#g-url').addEventListener('input', updateCloneHint);
+  $('#clone-form').addEventListener('submit', guard(async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const button = $('#btn-run-clone');
+    const result = $('#clone-result');
+    button.disabled = true;
+    result.hidden = false;
+    result.textContent = '取り込んでいます…（大きいリポジトリは少し時間がかかります）';
+    try {
+      const { app } = await api('/clone', {
+        method: 'POST',
+        body: { url: form.elements.url.value, root: form.elements.root.value, folder: form.elements.folder.value },
+      });
+      $('#clone-dialog').close();
+      toast(`「${app.name}」を取り込みました`);
+      await refresh();
+    } catch (err) {
+      result.textContent = err.message;
+      button.disabled = false;
+    }
+  }));
+
+  $('#save-form').addEventListener('submit', guard(async (e) => {
+    e.preventDefault();
+    const app = state.apps.find((a) => a.id === state.savingId);
+    if (!app) return;
+    const button = $('#btn-run-save');
+    const result = $('#save-result');
+    button.disabled = true;
+    result.hidden = false;
+    result.textContent = $('#s-push').checked ? '保存して GitHub に送っています…' : '保存しています…';
+    try {
+      const res = await api(`/apps/${app.id}/save`, {
+        method: 'POST', body: { message: $('#s-message').value, push: $('#s-push').checked },
+      });
+      $('#save-dialog').close();
+      toast(res.pushed ? `${app.name} を保存して GitHub に送りました` : res.note || `${app.name} を保存しました`);
+      await refresh();
+    } catch (err) {
+      result.textContent = err.message;
+      button.disabled = false;
+      await refresh();
+    }
   }));
   $('#btn-settings-close').addEventListener('click', () => $('#settings-dialog').close());
   $('#btn-add-root').addEventListener('click', guard(async () => {
@@ -820,4 +1079,6 @@ function stopPolling() {
 }
 
 wireEvents();
+api('/health').then((h) => { state.platform = h.platform || ''; render(); }).catch(() => {});
+loadSettings().catch(() => {});
 refresh().catch((err) => toast(err.message, true));

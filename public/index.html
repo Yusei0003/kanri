@@ -17,10 +17,17 @@
     </div>
   </div>
   <div class="topbar-actions">
-    <button class="btn" id="btn-settings" title="監視フォルダを設定すると、新しいアプリを自動で見つけて登録します">監視フォルダ</button>
-    <button class="btn" id="btn-scan">フォルダをスキャン</button>
+    <button class="btn" id="btn-settings" title="監視フォルダと GitHub アカウントの設定">設定</button>
     <a class="btn" id="btn-export" href="/api/export.csv" title="台帳を Excel で開ける CSV で保存します">台帳を出力</a>
-    <button class="btn btn-primary" id="btn-new">＋ アプリを登録</button>
+    <details class="menu" id="add-menu">
+      <summary class="btn">取り込む ▾</summary>
+      <div class="menu-items">
+        <button class="menu-item" id="btn-clone">GitHub から取り込む<small>別のアカウントのリポジトリも可</small></button>
+        <button class="menu-item" id="btn-scan">フォルダをスキャン<small>この Mac にあるものをまとめて登録</small></button>
+        <button class="menu-item" id="btn-new">手動で登録<small>フォルダと起動方法を自分で入れる</small></button>
+      </div>
+    </details>
+    <button class="btn btn-primary" id="btn-create">＋ 新しく作る</button>
     <button class="btn" id="btn-quit" title="kanri のサーバーを終了します">終了</button>
   </div>
 </header>
@@ -45,12 +52,15 @@
       <option value="commit">最近コミットした順</option>
     </select>
   </label>
+  <label class="toggle" id="account-filter-label" hidden>アカウント
+    <select id="account-filter" class="input input-sm"></select>
+  </label>
   <label class="toggle"><input type="checkbox" id="group-by-category" checked> 分類ごと</label>
   <label class="toggle"><input type="checkbox" id="hide-archived" checked> 凍結を隠す</label>
 </section>
 
 <main id="app-list" class="list"></main>
-<p class="empty" id="empty" hidden>まだアプリが登録されていません。「フォルダをスキャン」で自動検出するか、「＋ アプリを登録」から追加してください。</p>
+<p class="empty" id="empty" hidden>まだアプリが登録されていません。「設定」で監視フォルダを登録すると自動で見つけます。「取り込む」や「＋ 新しく作る」からも追加できます。</p>
 
 <!-- 編集ダイアログ -->
 <dialog id="edit-dialog" class="dialog">
@@ -131,7 +141,8 @@
 
 <!-- 監視フォルダ設定ダイアログ -->
 <dialog id="settings-dialog" class="dialog">
-  <h2>監視フォルダ</h2>
+  <h2>設定</h2>
+  <h3 class="dialog-section">監視フォルダ</h3>
   <p class="hint">
     ここに登録したフォルダの下を kanri が数分おきに見にいき、
     新しい git リポジトリを見つけたら「構想」ステータスで自動登録します。
@@ -144,10 +155,102 @@
     </div>
   </div>
   <ul id="settings-roots" class="todo-list"></ul>
+  <p class="hint">「新しく作る」「GitHub から取り込む」で作るフォルダも、ここに登録したフォルダの中に置きます。</p>
+
+  <h3 class="dialog-section">GitHub アカウント</h3>
+  <p class="hint">
+    GitHub のアカウントを複数使い分けているときに登録します。リポジトリの持ち主（URL の github.com/<b>この部分</b>/…）が
+    ここのアカウント名と一致するアプリは、kanri から保存するときにこの名前・メールでコミットし、
+    GitHub に送るときもこのアカウントでログインします。1つしか使っていなければ登録しなくてかまいません。
+  </p>
+  <ul id="settings-accounts" class="todo-list"></ul>
+  <form id="account-form" class="account-form">
+    <input class="input mono" id="account-login" placeholder="アカウント名（例: Yusei0003）" required>
+    <input class="input" id="account-name" placeholder="コミットする名前" required>
+    <input class="input" id="account-email" type="email" placeholder="コミットするメール" required>
+    <button class="btn btn-primary" type="submit">追加</button>
+  </form>
   <div class="dialog-actions">
     <span class="spacer"></span>
     <button type="button" class="btn" id="btn-settings-close">閉じる</button>
   </div>
+</dialog>
+
+<!-- 新しく作る -->
+<dialog id="create-dialog" class="dialog">
+  <form id="create-form" method="dialog">
+    <h2>新しいアプリを作る</h2>
+    <p class="hint">フォルダを作り、git の管理を始め、Claude Code 向けの説明書き（CLAUDE.md）まで用意して台帳に登録します。</p>
+    <div class="field"><label for="c-name">アプリ名 <span class="req">必須</span></label>
+      <input class="input" id="c-name" name="name" required placeholder="例: 会議室予約"></div>
+    <div class="field"><label for="c-description">何を作りたいか</label>
+      <textarea class="input" id="c-description" name="description" rows="2" placeholder="CLAUDE.md に書かれ、Claude Code が最初に読みます"></textarea></div>
+    <div class="row">
+      <div class="field"><label for="c-category">分類</label>
+        <input class="input" id="c-category" name="category" list="category-options"></div>
+      <div class="field"><label for="c-folder">フォルダ名 <span class="hint">空ならアプリ名</span></label>
+        <input class="input" id="c-folder" name="folder"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label for="c-root">置き場所</label>
+        <select class="input" id="c-root" name="root"></select></div>
+      <div class="field"><label for="c-account">GitHub アカウント</label>
+        <select class="input" id="c-account" name="account"></select></div>
+    </div>
+    <div class="field">
+      <label>種類</label>
+      <label class="toggle"><input type="radio" name="kind" value="html" checked> HTML を開くだけのアプリ（サーバー不要・おすすめ）</label>
+      <label class="toggle"><input type="radio" name="kind" value="empty"> 中身は Claude Code に任せる</label>
+    </div>
+    <label class="toggle" id="c-open-claude-label"><input type="checkbox" id="c-open-claude" checked> 作ったらすぐ Claude Code を開く</label>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn" data-close>キャンセル</button>
+      <button type="submit" class="btn btn-primary">作る</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- GitHub から取り込む -->
+<dialog id="clone-dialog" class="dialog">
+  <form id="clone-form" method="dialog">
+    <h2>GitHub から取り込む</h2>
+    <p class="hint">リポジトリをこの Mac にコピー（clone）して台帳に登録します。kanri.json があれば設定もそのまま戻ります。</p>
+    <div class="field"><label for="g-url">リポジトリの URL <span class="req">必須</span></label>
+      <input class="input mono" id="g-url" name="url" required placeholder="https://github.com/アカウント/リポジトリ"></div>
+    <p class="hint" id="g-account-hint"></p>
+    <div class="row">
+      <div class="field"><label for="g-root">置き場所</label>
+        <select class="input" id="g-root" name="root"></select></div>
+      <div class="field"><label for="g-folder">フォルダ名 <span class="hint">空ならリポジトリ名</span></label>
+        <input class="input" id="g-folder" name="folder"></div>
+    </div>
+    <pre class="log-view result-view" id="clone-result" hidden></pre>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn" data-close>閉じる</button>
+      <button type="submit" class="btn btn-primary" id="btn-run-clone">取り込む</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 保存（コミットして GitHub に送る） -->
+<dialog id="save-dialog" class="dialog">
+  <form id="save-form" method="dialog">
+    <h2 id="save-title">保存</h2>
+    <p class="hint" id="save-summary"></p>
+    <ul class="file-list mono" id="save-files"></ul>
+    <div class="field"><label for="s-message">何を変えたか <span class="hint">履歴に残るメモ（コミットメッセージ）</span></label>
+      <input class="input" id="s-message" name="message" placeholder="例: 印刷レイアウトを修正"></div>
+    <p class="hint" id="save-identity"></p>
+    <label class="toggle" id="s-push-label"><input type="checkbox" id="s-push" checked> GitHub にも送る</label>
+    <pre class="log-view result-view" id="save-result" hidden></pre>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn" data-close>閉じる</button>
+      <button type="submit" class="btn btn-primary" id="btn-run-save">保存する</button>
+    </div>
+  </form>
 </dialog>
 
 <!-- 詳細パネル -->

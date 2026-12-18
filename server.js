@@ -13,6 +13,8 @@ const manifest = require('./lib/manifest');
 const issues = require('./lib/issues');
 const history = require('./lib/history');
 const { exportCsv } = require('./lib/csv');
+const gitops = require('./lib/gitops');
+const templates = require('./lib/templates');
 const { scan, guessStartCommand, guessUrl, guessName, guessDescription } = require('./lib/scan');
 
 const PORT = Number(process.env.PORT) || 7788;
@@ -170,14 +172,49 @@ async function decorate(app) {
   const gitInfo = await git.info(app.repoPath);
   const runtime = runner.state(app.id);
   const manifestState = manifestStates.get(app.id) || {};
+  const account = store.accountFor(gitInfo.owner);
   return {
     ...app,
     runtime,
     git: gitInfo,
     effectiveUrl: appUrl(app),
     manifest: manifestState.state || 'unknown',
-    issues: issues.detect(app, { git: gitInfo, runtime, manifest: manifestState }),
+    issues: issues.detect(app, {
+      git: gitInfo, runtime, manifest: manifestState, account,
+      accountCount: (store.getSettings().accounts || []).length,
+    }),
   };
+}
+
+// アプリのリポジトリの持ち主に対応するアカウント設定（無ければ null）
+async function accountOfApp(app) {
+  return store.accountFor((await git.info(app.repoPath)).owner);
+}
+
+// 新しく作る・取り込むときの置き場所は、監視フォルダのどれかに限る（どこにでも書けないように）
+function resolveRoot(root) {
+  const roots = store.getSettings().scanRoots || [];
+  const target = root || roots[0];
+  if (!target) return { error: '先に「設定」で監視フォルダを登録してください（作ったアプリの置き場所になります）' };
+  if (!roots.some((r) => path.resolve(r) === path.resolve(target))) return { error: '置き場所は監視フォルダから選んでください' };
+  if (!fs.existsSync(target)) return { error: `監視フォルダが見つかりません: ${target}` };
+  return { root: target };
+}
+
+// Mac ではターミナルを開いて、そのフォルダで claude を起動する
+function openClaudeInTerminal(dir) {
+  if (process.platform !== 'darwin') return false;
+  const shellQuoted = `'${dir.replace(/'/g, `'\\''`)}'`;
+  const command = `cd ${shellQuoted} && claude`;
+  const appleScriptString = command.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  try {
+    spawn('osascript', ['-e', `tell application "Terminal"\n activate\n do script "${appleScriptString}"\nend tell`], {
+      detached: true, stdio: 'ignore',
+    }).unref();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const listDecorated = () => Promise.all(store.listApps().map((a) => syncManifest(a)).map(decorate));
@@ -207,7 +244,7 @@ async function handleApi(req, res, url) {
 
   // ランチャーが「もう起動しているか」を見分けるための応答。
   if (resource === 'health' && method === 'GET') {
-    return json(res, 200, { ok: true, app: 'kanri', pid: process.pid, port: PORT });
+    return json(res, 200, { ok: true, app: 'kanri', pid: process.pid, port: PORT, platform: process.platform });
   }
 
   if (resource === 'shutdown' && method === 'POST') {
@@ -296,6 +333,65 @@ async function handleApi(req, res, url) {
     if (action === 'history' && method === 'GET') {
       return json(res, 200, { history: history.list({ appId: id, limit: 100 }) });
     }
+
+    // 「保存」ダイアログ用：変更されたファイルと、誰としてコミットされるか
+    if (action === 'changes' && method === 'GET') {
+      if (!git.isRepo(app.repoPath)) return json(res, 400, { error: 'git で管理されていないフォルダです' });
+      const st = await gitops.status(app.repoPath);
+      const info = await git.info(app.repoPath, { force: true });
+      const account = store.accountFor(info.owner);
+      return json(res, 200, {
+        files: st.files,
+        branch: st.branch,
+        remote: info.remote,
+        owner: info.owner,
+        unpushed: info.unpushed,
+        identity: account?.name && account?.email ? { name: account.name, email: account.email, from: 'account' } : { ...st.identity, from: 'git' },
+      });
+    }
+
+    // 変更をコミットして GitHub に送る
+    if (action === 'save' && method === 'POST') {
+      if (!git.isRepo(app.repoPath)) return json(res, 400, { error: 'git で管理されていないフォルダです' });
+      const { message, push = true } = await readBody(req);
+      const account = await accountOfApp(app);
+      const result = await gitops.save(app.repoPath, {
+        message: String(message || '').trim() || `kanri から保存（${new Date().toLocaleString('ja-JP')}）`,
+        push: Boolean(push),
+        identity: account,
+      });
+      git.invalidate(app.repoPath);
+      const log = result.steps.map((st) => `$ git ${st.step}\n${st.stdout}${st.stderr}`.trim()).join('\n\n');
+      if (!result.ok) return json(res, 400, { error: result.error, log });
+      return json(res, 200, { ok: true, pushed: result.pushed, note: result.note || '', log, app: await decorate(app) });
+    }
+
+    // このリポジトリでコミットする人を、アカウント設定に合わせる
+    if (action === 'fix-identity' && method === 'POST') {
+      const account = await accountOfApp(app);
+      if (!account?.email) return json(res, 400, { error: 'このリポジトリの持ち主のアカウントが設定にありません' });
+      await gitops.setIdentity(app.repoPath, account);
+      git.invalidate(app.repoPath);
+      return json(res, 200, { ok: true, app: await decorate(app) });
+    }
+
+    // GitHub の URL にログイン名を入れ、どのアカウントで送るかを決める
+    if (action === 'fix-remote' && method === 'POST') {
+      const info = await git.info(app.repoPath, { force: true });
+      const account = store.accountFor(info.owner);
+      const parsed = gitops.parseGithubUrl(info.remote);
+      if (!account || !parsed) return json(res, 400, { error: 'GitHub の URL かアカウント設定が見つかりません' });
+      const result = await gitops.run(['remote', 'set-url', 'origin', gitops.cloneUrlFor(parsed, account.login)], { cwd: app.repoPath });
+      if (!result.ok) return json(res, 400, { error: result.stderr || '変更できませんでした' });
+      git.invalidate(app.repoPath);
+      return json(res, 200, { ok: true, app: await decorate(app) });
+    }
+
+    if (action === 'claude' && method === 'POST') {
+      if (!folderExists(app)) return json(res, 400, { error: 'フォルダが見つかりません' });
+      const opened = openClaudeInTerminal(app.repoPath);
+      return json(res, opened ? 200 : 400, opened ? { ok: true } : { error: 'この PC ではターミナルを自動で開けません', command: `cd "${app.repoPath}" && claude` });
+    }
   }
 
   if (resource === 'scan' && method === 'POST') {
@@ -323,6 +419,75 @@ async function handleApi(req, res, url) {
       url: guessUrl(repoPath),
       github: info.githubUrl || '',
     }));
+  }
+
+  // GitHub から取り込む（clone して台帳に登録）。別アカウントのリポジトリにも対応する。
+  if (resource === 'clone' && method === 'POST') {
+    const body = await readBody(req);
+    const parsed = gitops.parseGithubUrl(body.url);
+    if (!parsed) return json(res, 400, { error: 'GitHub の URL を入れてください（例: https://github.com/アカウント/リポジトリ）' });
+    const { root, error } = resolveRoot(body.root);
+    if (error) return json(res, 400, { error });
+    const folder = gitops.safeFolderName(body.folder || parsed.repo);
+    if (!folder) return json(res, 400, { error: 'フォルダ名に使えない文字が入っています' });
+    const dest = path.join(root, folder);
+    if (fs.existsSync(dest)) return json(res, 400, { error: `同じ名前のフォルダがすでにあります: ${dest}` });
+
+    const account = store.accountFor(parsed.owner);
+    const result = await gitops.clone(gitops.cloneUrlFor(parsed, account?.login), dest);
+    if (!result.ok) {
+      return json(res, 400, {
+        error: `取り込めませんでした。\n${gitops.explainFailure(result.stderr, { login: account?.login || parsed.owner }) || result.stderr.trim()}`,
+        log: result.stderr,
+      });
+    }
+    if (account) await gitops.setIdentity(dest, account);
+
+    const info = await git.info(dest, { force: true });
+    const app = store.addApp(withManifest({
+      name: guessName(dest),
+      description: guessDescription(dest),
+      repoPath: dest,
+      startCommand: guessStartCommand(dest),
+      url: guessUrl(dest),
+      github: info.githubUrl || '',
+      status: 'developing',
+      preferManifest: true,
+    }), { source: 'clone' });
+    persistManifest(app);
+    return json(res, 201, { app: await decorate(app) });
+  }
+
+  // 新しいアプリのフォルダを作り、git の管理と Claude Code 向けのひな形まで済ませる
+  if (resource === 'create' && method === 'POST') {
+    const body = await readBody(req);
+    const name = String(body.name || '').trim();
+    if (!name) return json(res, 400, { error: 'アプリ名を入れてください' });
+    const { root, error } = resolveRoot(body.root);
+    if (error) return json(res, 400, { error });
+    const folder = gitops.safeFolderName(body.folder || name);
+    if (!folder) return json(res, 400, { error: 'フォルダ名に使えない文字（/ \\ : * ? " < > | や先頭の . -）が入っています' });
+    const dest = path.join(root, folder);
+    if (fs.existsSync(dest)) return json(res, 400, { error: `同じ名前のフォルダがすでにあります: ${dest}` });
+
+    await gitops.init(dest);
+    const files = templates.files({ name, description: String(body.description || '').trim(), kind: body.kind });
+    for (const [file, content] of Object.entries(files)) fs.writeFileSync(path.join(dest, file), content, 'utf8');
+    const account = store.accountFor(body.account);
+    if (account) await gitops.setIdentity(dest, account);
+
+    const app = store.addApp({
+      name,
+      description: String(body.description || '').trim(),
+      category: String(body.category || '').trim(),
+      repoPath: dest,
+      startCommand: guessStartCommand(dest),
+      url: guessUrl(dest),
+      status: 'idea',
+    }, { source: 'create' });
+    persistManifest(app);
+    if (body.openClaude) openClaudeInTerminal(dest);
+    return json(res, 201, { app: await decorate(app) });
   }
 
   if (resource === 'import' && method === 'POST') {

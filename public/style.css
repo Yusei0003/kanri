@@ -260,3 +260,38 @@ a.btn { text-decoration: none; display: inline-block; }
 @media (min-width: 960px) {
   body.has-detail { padding-right: 460px; }
 }
+
+/* 取り込むメニュー */
+.menu { position: relative; }
+.menu > summary { list-style: none; }
+.menu > summary::-webkit-details-marker { display: none; }
+.menu-items {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; min-width: 260px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: 6px; display: flex; flex-direction: column;
+}
+.menu-item {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 1px; text-align: left;
+  border: none; background: none; color: var(--text); font: inherit; padding: 8px 10px;
+  border-radius: 8px; cursor: pointer;
+}
+.menu-item:hover { background: var(--surface-2); }
+.menu-item small { color: var(--text-dim); font-size: 11.5px; }
+
+/* 設定・保存ダイアログ */
+.dialog-section { font-size: 13px; margin: 16px 0 6px; }
+.account-form { display: grid; grid-template-columns: 1fr 1fr 1.3fr auto; gap: 6px; margin-top: 8px; }
+.file-list {
+  list-style: none; margin: 8px 0 12px; padding: 8px 10px; max-height: 30vh; overflow: auto;
+  background: var(--surface-2); border-radius: var(--radius); font-size: 12px;
+}
+.file-list:empty { display: none; }
+.file-state { display: inline-block; min-width: 4em; color: var(--text-dim); }
+.result-view { height: auto; max-height: 30vh; white-space: pre-wrap; font-family: inherit; font-size: 12.5px; }
+.owner { color: var(--accent); }
+.btn-save { color: var(--warn); border-color: var(--warn); }
+
+@media (max-width: 720px) {
+  .account-form { grid-template-columns: 1fr; }
+  .menu-items { right: auto; left: 0; }
+}
