@@ -16,6 +16,7 @@ const history = require('./lib/history');
 const { exportCsv } = require('./lib/csv');
 const gitops = require('./lib/gitops');
 const templates = require('./lib/templates');
+const github = require('./lib/github');
 const { scan, guessStartCommand, guessUrl, guessName, guessDescription } = require('./lib/scan');
 
 const PORT = Number(process.env.PORT) || 7788;
@@ -186,6 +187,28 @@ function withManifest(input) {
   return merged;
 }
 
+// GitHub との同期で「この Mac に無い」状態で登録されていたアプリ（またはフォルダが見つからなくなったアプリ）に、
+// 見つかったフォルダをつなぐ。同じアプリが2行にならないようにするため。つないだら更新後のアプリ、なければ null。
+// overwrite: 画面から登録したときは入力内容を優先、自動検出などでは空の項目だけ埋める。
+function linkToExisting(input, { source, overwrite = false }) {
+  if (!input.github || !input.repoPath) return null;
+  const existing = store.findByGithub(input.github);
+  if (!existing || folderExists(existing)) return null;
+  const patch = { repoPath: input.repoPath };
+  for (const [key, value] of Object.entries(input)) {
+    if (key === 'repoPath' || value == null || value === '') continue;
+    const current = existing[key];
+    const empty = current == null || current === '' || (Array.isArray(current) && current.length === 0);
+    if (overwrite || empty) patch[key] = value;
+  }
+  // 自動でつないだだけでは「確認済み」を取り消さない
+  if (!overwrite) delete patch.autoDetected;
+  manifestStates.delete(existing.id);
+  const updated = store.updateApp(existing.id, patch, { source });
+  git.invalidate(updated.repoPath);
+  return syncManifest(updated); // フォルダの kanri.json があればそちらを正とする
+}
+
 // 「開くURL」欄に index.html のようなファイル名や localhost:3000 だけを書いても開けるように直す
 function normalizeUrlInput(body, repoPath) {
   const url = typeof body.url === 'string' ? body.url.trim() : null;
@@ -287,7 +310,10 @@ async function handleApi(req, res, url) {
     }
     if (method === 'POST') {
       const body = await readBody(req);
-      const app = store.addApp(withManifest(normalizeUrlInput(body, body.repoPath)), { source: 'ui' });
+      const input = withManifest(normalizeUrlInput(body, body.repoPath));
+      const linked = linkToExisting(input, { source: 'ui', overwrite: true });
+      if (linked) return json(res, 200, { app: await decorate(linked), linked: true });
+      const app = store.addApp(input, { source: 'ui' });
       persistManifest(app);
       return json(res, 201, { app: await decorate(app) });
     }
@@ -425,7 +451,7 @@ async function handleApi(req, res, url) {
     const { root } = await readBody(req);
     if (!root) return json(res, 400, { error: 'フォルダを指定してください' });
     if (!fs.existsSync(root)) return json(res, 400, { error: `フォルダが見つかりません: ${root}` });
-    const known = new Set(store.listApps().map((a) => path.resolve(a.repoPath)));
+    const known = new Set(store.listApps().filter((a) => a.repoPath).map((a) => path.resolve(a.repoPath)));
     const found = scan(root).map((f) => ({ ...f, registered: known.has(path.resolve(f.repoPath)) }));
     return json(res, 200, { found });
   }
@@ -471,7 +497,7 @@ async function handleApi(req, res, url) {
     if (account) await gitops.setIdentity(dest, account);
 
     const info = await git.info(dest, { force: true });
-    const app = store.addApp(withManifest({
+    const input = withManifest({
       name: guessName(dest),
       description: guessDescription(dest),
       repoPath: dest,
@@ -480,7 +506,11 @@ async function handleApi(req, res, url) {
       github: info.githubUrl || '',
       status: 'developing',
       preferManifest: true,
-    }), { source: 'clone' });
+    });
+    // GitHub との同期で登録済みのアプリなら、その行にフォルダをつなぐ
+    const linked = linkToExisting({ ...input, url: guessUrl(dest) || input.url }, { source: 'clone' });
+    if (linked) return json(res, 200, { app: await decorate(linked), linked: true });
+    const app = store.addApp(input, { source: 'clone' });
     persistManifest(app);
     return json(res, 201, { app: await decorate(app) });
   }
@@ -519,15 +549,19 @@ async function handleApi(req, res, url) {
 
   if (resource === 'import' && method === 'POST') {
     const { items } = await readBody(req);
-    const known = new Set(store.listApps().map((a) => path.resolve(a.repoPath)));
+    const known = new Set(store.listApps().filter((a) => a.repoPath).map((a) => path.resolve(a.repoPath)));
     const added = [];
     for (const item of items || []) {
       if (!item?.repoPath || known.has(path.resolve(item.repoPath))) continue;
       const info = await git.info(item.repoPath, { force: true });
-      const app = store.addApp(withManifest({
+      const input = withManifest({
         ...item, github: info.githubUrl || '', status: 'developing', preferManifest: true,
-      }), { source: 'scan' });
-      persistManifest(app);
+      });
+      let app = linkToExisting(input, { source: 'scan' });
+      if (!app) {
+        app = store.addApp(input, { source: 'scan' });
+        persistManifest(app);
+      }
       added.push(app);
       known.add(path.resolve(item.repoPath));
     }
@@ -541,8 +575,20 @@ async function handleApi(req, res, url) {
       const settings = store.updateSettings(body);
       // 監視フォルダを追加した直後は、次の定期スキャン（最大5分後）を待たせない。
       if (body.scanRoots) await autoScanOnce();
+      // アカウントを追加した・自動登録を入れたときは、すぐ GitHub を見にいく（画面は待たせない）
+      if (body.accounts || body.githubAutoSync === true) {
+        githubSyncOnce().catch((err) => console.error('[kanri] GitHub との同期に失敗しました:', err.message));
+      }
       return json(res, 200, { settings });
     }
+  }
+
+  if (resource === 'github' && !id && method === 'GET') {
+    return json(res, 200, publicGithubState());
+  }
+  if (resource === 'github' && id === 'sync' && method === 'POST') {
+    await githubSyncOnce({ force: true });
+    return json(res, 200, publicGithubState());
   }
 
   return json(res, 404, { error: `未対応のエンドポイントです: ${method} ${url.pathname}` });
@@ -580,7 +626,7 @@ async function autoScanOnce() {
   const { scanRoots } = store.getSettings();
   if (!scanRoots?.length) return;
 
-  const known = new Set(store.listApps().map((a) => path.resolve(a.repoPath)));
+  const known = new Set(store.listApps().filter((a) => a.repoPath).map((a) => path.resolve(a.repoPath)));
   let addedCount = 0;
   for (const root of scanRoots) {
     if (!fs.existsSync(root)) continue;
@@ -592,7 +638,7 @@ async function autoScanOnce() {
       const info = await git.info(found.repoPath, { force: true });
       // kanri.json があるのは以前 kanri で管理していたアプリ。その設定のまま「確認済み」で戻す。
       const restored = manifest.read(found.repoPath).state === 'ok';
-      const app = store.addApp(withManifest({
+      const input = withManifest({
         name: found.name,
         description: found.description || '',
         repoPath: found.repoPath,
@@ -602,7 +648,10 @@ async function autoScanOnce() {
         autoDetected: !restored,
         github: info.githubUrl || '',
         preferManifest: true,
-      }), { source: restored ? 'kanri.json' : 'auto-scan' });
+      });
+      // GitHub との同期で先に登録されていたら、その行にフォルダをつなぐ
+      if (linkToExisting(input, { source: 'auto-scan' })) continue;
+      const app = store.addApp(input, { source: restored ? 'kanri.json' : 'auto-scan' });
       persistManifest(app);
       addedCount++;
     }
@@ -610,10 +659,110 @@ async function autoScanOnce() {
   if (addedCount > 0) console.log(`[kanri] 監視フォルダから ${addedCount} 件を自動検出して登録しました`);
 }
 
-autoScanOnce().catch((err) => console.error('[kanri] 自動スキャンに失敗しました:', err.message));
-setInterval(() => {
-  autoScanOnce().catch((err) => console.error('[kanri] 自動スキャンに失敗しました:', err.message));
-}, AUTO_SCAN_INTERVAL_MS).unref();
+// ---------- GitHub との同期 ----------
+// 設定に登録した GitHub アカウントのリポジトリを読み、台帳に無いものを登録する（この Mac に無くても）。
+// GitHub には書き込まない。フォークは自分のアプリではないことが多いので載せない。
+const GITHUB_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+const githubState = { running: null, lastRunAt: null, accounts: {} }; // login -> 結果
+
+const isLocalUrl = (url) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(url);
+
+// 台帳のアプリを「owner/repo」で引けるようにする。github 欄が空でも、フォルダの git の設定から分かる。
+async function appsByGithubKey() {
+  const map = new Map();
+  for (const app of store.listApps()) {
+    let key = store.githubKey(app.github);
+    if (!key && app.repoPath) key = store.githubKey((await git.info(app.repoPath)).githubUrl);
+    if (key && !map.has(key)) map.set(key, app);
+  }
+  return map;
+}
+
+function newAppFromGithub(repo, data) {
+  const fromFile = data ? manifest.fromManifest(data, '') : {};
+  // フォルダの中のファイル（index.html など）や localhost は、この Mac に取り込むまで開けない
+  const fileUrl = typeof data?.url === 'string' ? data.url : '';
+  const url = repo.pagesUrl || (/^https?:\/\//i.test(fileUrl) && !isLocalUrl(fileUrl) ? fileUrl : '');
+  return {
+    ...fromFile,
+    name: fromFile.name || repo.name,
+    description: fromFile.description || repo.description,
+    url,
+    repoPath: '',
+    github: repo.htmlUrl,
+    visibility: repo.private ? 'private' : 'public',
+    githubPushedAt: repo.pushedAt,
+    status: repo.archived ? 'archived' : fromFile.status || 'idea',
+    autoDetected: !data,
+  };
+}
+
+async function syncAccount(login, known) {
+  const { repos, withPrivate, token } = await github.listRepos(login);
+  const own = repos.filter((r) => !r.fork);
+  let added = 0;
+  for (const repo of own) {
+    const existing = known.get(repo.key);
+    if (existing) {
+      // 公開範囲・最終更新など、GitHub 側で変わる情報だけ合わせる（入力した内容は変えない）
+      const patch = {};
+      const visibility = repo.private ? 'private' : 'public';
+      if (existing.visibility !== visibility) patch.visibility = visibility;
+      if (existing.githubPushedAt !== repo.pushedAt) patch.githubPushedAt = repo.pushedAt;
+      if (!existing.github) patch.github = repo.htmlUrl;
+      if (!existing.description && repo.description) patch.description = repo.description;
+      if (!existing.repoPath && !existing.url && repo.pagesUrl) patch.url = repo.pagesUrl;
+      if (Object.keys(patch).length) store.updateApp(existing.id, patch, { source: 'github' });
+      continue;
+    }
+    if (store.isRepoIgnored(repo.key)) continue; // 台帳から削除したものは復活させない
+    const app = store.addApp(newAppFromGithub(repo, await github.readManifest(repo, token)), { source: 'github' });
+    known.set(repo.key, app);
+    added++;
+  }
+  return { count: own.length, withPrivate, added };
+}
+
+function githubSyncOnce({ force = false } = {}) {
+  if (githubState.running) return githubState.running;
+  const { accounts, githubAutoSync } = store.getSettings();
+  if (!accounts?.length || (!force && githubAutoSync === false)) return Promise.resolve(githubState);
+  githubState.running = (async () => {
+    const known = await appsByGithubKey();
+    let total = 0;
+    for (const { login } of accounts) {
+      try {
+        const result = await syncAccount(login, known);
+        githubState.accounts[login] = { at: new Date().toISOString(), ...result, error: null };
+        total += result.added;
+      } catch (err) {
+        githubState.accounts[login] = { at: new Date().toISOString(), error: err.message };
+        console.error(`[kanri] GitHub（@${login}）を読めませんでした:`, err.message);
+      }
+    }
+    githubState.lastRunAt = new Date().toISOString();
+    if (total > 0) console.log(`[kanri] GitHub から ${total} 件を登録しました`);
+    return githubState;
+  })().finally(() => { githubState.running = null; });
+  return githubState.running;
+}
+
+const publicGithubState = () => ({
+  running: Boolean(githubState.running),
+  lastRunAt: githubState.lastRunAt,
+  accounts: githubState.accounts,
+});
+
+// 先にこの Mac のフォルダを登録してから GitHub を見る（同じアプリが「この Mac に無い」で入らないように）
+async function backgroundRefresh() {
+  await autoScanOnce().catch((err) => console.error('[kanri] 自動スキャンに失敗しました:', err.message));
+  if (!githubState.lastRunAt || Date.now() - Date.parse(githubState.lastRunAt) >= GITHUB_SYNC_INTERVAL_MS - 1000) {
+    await githubSyncOnce().catch((err) => console.error('[kanri] GitHub との同期に失敗しました:', err.message));
+  }
+}
+
+backgroundRefresh();
+setInterval(backgroundRefresh, AUTO_SCAN_INTERVAL_MS).unref();
 
 let shuttingDown = false;
 async function shutdown() {

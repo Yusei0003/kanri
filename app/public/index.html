@@ -57,6 +57,7 @@
   </label>
   <label class="toggle"><input type="checkbox" id="group-by-category" checked> 分類ごと</label>
   <label class="toggle"><input type="checkbox" id="hide-archived" checked> 凍結を隠す</label>
+  <label class="toggle" title="GitHub にだけあって、この Mac に取り込んでいないアプリを一覧から隠します"><input type="checkbox" id="hide-remote"> この Mac に無いものを隠す</label>
 </section>
 
 <main id="app-list" class="list"></main>
@@ -159,9 +160,9 @@
 
   <h3 class="dialog-section">GitHub アカウント</h3>
   <p class="hint">
-    GitHub のアカウントを複数使い分けているときに登録します。リポジトリの持ち主（URL の github.com/<b>この部分</b>/…）が
-    ここのアカウント名と一致するアプリは、kanri から保存するときにこの名前・メールでコミットし、
-    GitHub に送るときもこのアカウントでログインします。1つしか使っていなければ登録しなくてかまいません。
+    登録したアカウントの GitHub のリポジトリは、この Mac に無いものも含めて自動で一覧に載ります（GitHub には何も書き込みません）。
+    また、リポジトリの持ち主（URL の github.com/<b>この部分</b>/…）がここのアカウント名と一致するアプリは、
+    kanri から保存するときにこの名前・メールでコミットし、GitHub に送るときもこのアカウントでログインします。
   </p>
   <ul id="settings-accounts" class="todo-list"></ul>
   <form id="account-form" class="account-form">
@@ -170,6 +171,11 @@
     <input class="input" id="account-email" type="email" placeholder="コミットするメール" required>
     <button class="btn btn-primary" type="submit">追加</button>
   </form>
+  <div id="github-sync-area" class="github-sync" hidden>
+    <label class="toggle"><input type="checkbox" id="github-auto-sync"> 登録したアカウントの GitHub のリポジトリを、自動で一覧に載せる（この Mac に無いものも）</label>
+    <ul id="github-sync-status" class="todo-list"></ul>
+    <button type="button" class="btn btn-sm" id="btn-github-sync">今すぐ GitHub を確認</button>
+  </div>
   <div class="dialog-actions">
     <span class="spacer"></span>
     <button type="button" class="btn" id="btn-settings-close">閉じる</button>

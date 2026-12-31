@@ -37,6 +37,10 @@ const SOURCE_LABELS = {
   system: 'kanri',
 };
 const NO_GITHUB = '__none';
+// リポジトリの持ち主。この Mac に無い（GitHub にだけある）アプリは GitHub の URL から読む。
+const ownerOf = (app) => app.git?.owner || /github\.com[/:]([A-Za-z0-9-]+)\//i.exec(app.github || '')?.[1] || '';
+// GitHub にだけあって、この Mac にまだ取り込んでいないアプリ
+const isGithubOnly = (app) => !app.repoPath && Boolean(app.github);
 const UNCATEGORIZED = '未分類';
 
 // 並び順・分類表示・閉じたグループはブラウザに覚えておく（無くても動く）
@@ -54,6 +58,7 @@ function savePrefs() {
       groupByCategory: state.groupByCategory,
       collapsed: [...state.collapsed],
       issuesOpen: state.issuesOpen,
+      hideRemote: state.hideRemote,
     }));
   } catch { /* 保存できなくても困らない */ }
 }
@@ -67,6 +72,7 @@ const state = {
   groupByCategory: prefs.groupByCategory ?? true,
   collapsed: new Set(prefs.collapsed || []),
   issuesOpen: prefs.issuesOpen ?? true,
+  hideRemote: prefs.hideRemote ?? false, // この Mac に無い（GitHub にだけある）アプリを隠す
   showInfoIssues: false,
   detailId: null,
   detailTab: 'todos',
@@ -139,8 +145,9 @@ function relativeTime(iso) {
 
 function matchesFilter(app) {
   if (state.hideArchived && app.status === 'archived' && state.statusFilter !== 'archived') return false;
+  if (state.hideRemote && isGithubOnly(app)) return false;
   if (state.statusFilter && app.status !== state.statusFilter) return false;
-  if (state.accountFilter && (app.git?.owner || NO_GITHUB) !== state.accountFilter) return false;
+  if (state.accountFilter && (ownerOf(app) || NO_GITHUB) !== state.accountFilter) return false;
   const q = state.search.trim().toLowerCase();
   if (!q) return true;
   return [app.name, app.description, app.category, app.business, app.users, app.repoPath, ...(app.tags || [])]
@@ -271,8 +278,14 @@ function renderRow(app) {
   const todos = app.todos || [];
   const doneCount = todos.filter((t) => t.done).length;
 
+  const githubOnly = isGithubOnly(app);
   const meta = [];
-  if (git.isRepo) {
+  if (githubOnly) {
+    const owner = ownerOf(app);
+    if (owner) meta.push(el('span', { className: 'owner', textContent: `@${owner}`, title: 'GitHub のアカウント（リポジトリの持ち主）' }));
+    if (app.visibility === 'private') meta.push(el('span', { textContent: '🔒 非公開' }));
+    if (app.githubPushedAt) meta.push(el('span', { textContent: `GitHub 更新 ${relativeTime(app.githubPushedAt)}` }));
+  } else if (git.isRepo) {
     if (git.owner) meta.push(el('span', { className: 'owner', textContent: `@${git.owner}`, title: 'GitHub のアカウント（リポジトリの持ち主）' }));
     meta.push(el('span', {}, [el('code', { className: 'mono', textContent: git.branch || '?' })]));
     if (git.lastCommit) meta.push(el('span', { textContent: `最終コミット ${relativeTime(git.lastCommit.date)}` }));
@@ -300,7 +313,14 @@ function renderRow(app) {
   const actions = [];
   // HTML を開くだけのアプリには「起動」が要らない。押せない起動ボタンを出すと迷うので、「開く」を主役にする。
   const openOnly = !app.startCommand && !running && Boolean(app.effectiveUrl);
-  if (!openOnly) {
+  if (githubOnly) {
+    actions.push(el('button', {
+      className: 'btn btn-sm btn-primary',
+      textContent: '⬇ 取り込む',
+      title: 'この Mac にコピー（clone）して、起動・編集・保存できるようにします',
+      onclick: guard(() => openClone(app.github)),
+    }));
+  } else if (!openOnly) {
     actions.push(el('button', {
       className: running ? 'btn btn-sm' : 'btn btn-sm btn-primary',
       textContent: running ? '■ 停止' : '▶ 起動',
@@ -315,7 +335,7 @@ function renderRow(app) {
   }
   if (app.effectiveUrl) {
     actions.push(el('button', {
-      className: openOnly ? 'btn btn-sm btn-primary' : 'btn btn-sm',
+      className: openOnly && !githubOnly ? 'btn btn-sm btn-primary' : 'btn btn-sm',
       textContent: openOnly ? '↗ 開く' : '開く',
       title: openOnly ? 'サーバーの起動は不要です。ブラウザで直接開きます' : app.effectiveUrl,
       onclick: guard(async () => { await api(`/apps/${app.id}/open`, { method: 'POST' }); }),
@@ -372,8 +392,15 @@ function renderRow(app) {
         running ? el('span', { className: 'dot', title: `PID ${app.runtime.pid}` }) : null,
         el('span', { className: 'row-name', textContent: app.name }),
         el('span', { className: `badge badge-${app.status}`, textContent: STATUS_LABELS[app.status] || app.status }),
+        githubOnly
+          ? el('span', { className: 'badge badge-remote', textContent: 'この Mac に無い', title: 'GitHub にだけあります。「取り込む」でこの Mac にコピーできます' })
+          : null,
         app.autoDetected
-          ? el('span', { className: 'badge badge-auto', textContent: '自動検出', title: '監視フォルダから kanri が自動で見つけて登録しました' })
+          ? el('span', {
+            className: 'badge badge-auto',
+            textContent: '自動検出',
+            title: githubOnly ? 'GitHub のリポジトリ一覧から kanri が自動で登録しました' : '監視フォルダから kanri が自動で見つけて登録しました',
+          })
           : null,
         actionable.length
           ? el('span', {
@@ -440,13 +467,13 @@ function renderGroup(group) {
 
 // GitHub アカウントが2つ以上（または GitHub 無しが混在）のときだけ絞り込みを出す
 function renderAccountFilter() {
-  const owners = [...new Set(state.apps.map((a) => a.git?.owner || NO_GITHUB))]
+  const owners = [...new Set(state.apps.map((a) => ownerOf(a) || NO_GITHUB))]
     .sort((a, b) => (a === NO_GITHUB) - (b === NO_GITHUB) || a.localeCompare(b));
   const label = $('#account-filter-label');
   label.hidden = owners.length < 2;
   if (state.accountFilter && !owners.includes(state.accountFilter)) state.accountFilter = '';
   const select = $('#account-filter');
-  const count = (o) => state.apps.filter((a) => (a.git?.owner || NO_GITHUB) === o).length;
+  const count = (o) => state.apps.filter((a) => (ownerOf(a) || NO_GITHUB) === o).length;
   select.replaceChildren(
     el('option', { value: '', textContent: 'すべて' }),
     ...owners.map((o) => el('option', { value: o, textContent: `${o === NO_GITHUB ? 'GitHub なし' : `@${o}`}（${count(o)}）` })),
@@ -643,8 +670,40 @@ async function patchSettings(body) {
 function applySettings(settings) {
   state.scanRoots = settings.scanRoots || [];
   state.accounts = settings.accounts || [];
+  $('#github-auto-sync').checked = settings.githubAutoSync !== false;
   renderSettingsRoots(state.scanRoots);
   renderSettingsAccounts(state.accounts);
+  renderGithubStatus();
+}
+
+// 各アカウントの GitHub 確認結果
+function renderGithubStatus() {
+  const gh = state.github || { accounts: {} };
+  $('#github-sync-area').hidden = state.accounts.length === 0;
+  $('#btn-github-sync').disabled = Boolean(gh.running);
+  $('#btn-github-sync').textContent = gh.running ? '確認しています…' : '今すぐ GitHub を確認';
+  $('#github-sync-status').replaceChildren(...state.accounts.map((account) => {
+    const r = gh.accounts?.[account.login];
+    let text;
+    let hint = '';
+    if (!r) text = gh.running ? '確認しています…' : 'まだ確認していません';
+    else if (r.error) text = `⚠ ${r.error}`;
+    else {
+      text = `${r.withPrivate ? '非公開も含めて' : '公開リポジトリ'} ${r.count}件${r.added ? `（新しく ${r.added}件を登録）` : ''}・確認 ${relativeTime(r.at)}`;
+      if (!r.withPrivate) {
+        hint = 'この Mac に、このアカウントのログイン情報が覚えられていません。非公開のリポジトリを1つ「GitHub から取り込む」でログインして取り込むと、次から非公開のものも並びます。';
+      }
+    }
+    return el('li', {}, [
+      el('span', {}, [el('b', { className: 'mono', textContent: `@${account.login}` }), ` ${text}`,
+        hint ? el('small', { className: 'hint block', textContent: hint }) : null]),
+    ]);
+  }));
+}
+
+async function loadGithubStatus() {
+  state.github = await api('/github');
+  renderGithubStatus();
 }
 
 function renderSettingsRoots(roots) {
@@ -693,6 +752,21 @@ function requireRoots() {
   return false;
 }
 
+async function runGithubSync() {
+  state.github = { ...(state.github || { accounts: {} }), running: true };
+  renderGithubStatus();
+  const before = state.apps.length;
+  try {
+    state.github = await api('/github/sync', { method: 'POST' });
+  } finally {
+    if (state.github?.running) state.github.running = false;
+    renderGithubStatus();
+  }
+  await refresh();
+  const added = state.apps.length - before;
+  if (added > 0) toast(`GitHub から ${added}件を一覧に載せました`);
+}
+
 // ---------- 新しく作る ----------
 async function openCreate() {
   await loadSettings();
@@ -707,7 +781,7 @@ async function openCreate() {
 }
 
 // ---------- GitHub から取り込む ----------
-async function openClone() {
+async function openClone(url = '') {
   await loadSettings();
   if (!requireRoots()) return;
   $('#clone-form').reset();
@@ -715,8 +789,11 @@ async function openClone() {
   $('#clone-result').hidden = true;
   $('#g-account-hint').textContent = '';
   $('#btn-run-clone').disabled = false;
+  $('#g-url').value = typeof url === 'string' ? url : '';
+  updateCloneHint();
   $('#clone-dialog').showModal();
-  $('#g-url').focus();
+  if (url) $('#btn-run-clone').focus();
+  else $('#g-url').focus();
 }
 
 function updateCloneHint() {
@@ -827,6 +904,8 @@ function wireEvents() {
   $('#sort').value = state.sort;
   $('#sort').addEventListener('change', (e) => { state.sort = e.target.value; savePrefs(); render(); });
   $('#group-by-category').checked = state.groupByCategory;
+  $('#hide-remote').checked = state.hideRemote;
+  $('#hide-remote').addEventListener('change', (e) => { state.hideRemote = e.target.checked; savePrefs(); render(); });
   $('#group-by-category').addEventListener('change', (e) => { state.groupByCategory = e.target.checked; savePrefs(); render(); });
   $('#issues').open = state.issuesOpen;
   $('#issues').addEventListener('toggle', (e) => { state.issuesOpen = e.target.open; savePrefs(); });
@@ -883,6 +962,7 @@ function wireEvents() {
 
   $('#btn-settings').addEventListener('click', guard(async () => {
     await loadSettings();
+    loadGithubStatus().catch(() => {});
     if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
     $('#settings-new-root').focus();
   }));
@@ -896,8 +976,13 @@ function wireEvents() {
     if (!/^[A-Za-z0-9-]+$/.test(account.login)) return toast('アカウント名は英数字とハイフンだけです', true);
     await patchSettings({ accounts: [...state.accounts.filter((a) => a.login.toLowerCase() !== account.login.toLowerCase()), account] });
     e.target.reset();
-    toast(`@${account.login} を登録しました`);
+    toast(`@${account.login} を登録しました。GitHub のリポジトリを確認します`);
     await refresh();
+    await runGithubSync();
+  }));
+  $('#btn-github-sync').addEventListener('click', guard(runGithubSync));
+  $('#github-auto-sync').addEventListener('change', guard(async (e) => {
+    await patchSettings({ githubAutoSync: e.target.checked });
   }));
 
   // 取り込むメニュー：選んだら閉じる。外側をクリックしても閉じる。

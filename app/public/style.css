@@ -166,6 +166,9 @@ a.btn { text-decoration: none; display: inline-block; }
 .badge-production { color: var(--ok); border-color: var(--ok); }
 .badge-archived { opacity: .6; }
 .badge-auto { border-style: dashed; color: var(--text-dim); }
+.badge-remote { color: var(--accent); border-color: var(--accent); }
+.github-sync { margin-top: 12px; display: grid; gap: 8px; justify-items: start; }
+.hint.block { display: block; margin-top: 2px; }
 .badge-issue-warn { color: var(--warn); border-color: var(--warn); }
 .badge-issue-error { color: var(--danger); border-color: var(--danger); }
 .tag-category { background: none; border: 1px solid var(--border); }

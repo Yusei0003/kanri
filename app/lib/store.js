@@ -19,7 +19,9 @@ const DEFAULT_DATA = {
   apps: [],
   // ignoredPaths: 台帳から削除したアプリ。監視フォルダの自動検出で復活させないため。
   // accounts: GitHub アカウントごとの「コミットする人」。複数アカウントの使い分け用。
-  settings: { scanRoots: [], ignoredPaths: [], accounts: [], openBrowserOnStart: true },
+  // ignoredRepos: 台帳から削除したアプリの GitHub リポジトリ（owner/repo）。GitHub との同期で復活させないため。
+  // githubAutoSync: 登録した GitHub アカウントのリポジトリを、自動で台帳に載せるか。
+  settings: { scanRoots: [], ignoredPaths: [], ignoredRepos: [], accounts: [], openBrowserOnStart: true, githubAutoSync: true },
 };
 
 let cache = null;
@@ -104,6 +106,9 @@ function normalizeApp(input, base = {}, { touch = true } = {}) {
     port: input.port === '' ? null : input.port == null ? base.port ?? null : Number(input.port) || null,
     url: str(input.url, base.url).trim(),
     github: str(input.github, base.github).trim(),
+    // GitHub から読んだ情報（同期のたびに更新する）
+    visibility: ['public', 'private'].includes(input.visibility) ? input.visibility : base.visibility || '',
+    githubPushedAt: input.githubPushedAt ?? base.githubPushedAt ?? null,
     status,
     tags: normalizeTags(input.tags ?? base.tags),
     // 台帳情報：上司への報告や情報セキュリティの棚卸しで聞かれる項目
@@ -131,6 +136,12 @@ function normalizeTags(tags) {
 
 const samePath = (a, b) => Boolean(a && b) && path.resolve(a) === path.resolve(b);
 
+// GitHub の URL から「owner/repo」（小文字）を取り出す。GitHub でなければ ''。
+function githubKey(url) {
+  const m = String(url || '').trim().match(/github\.com[/:]([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/i);
+  return m ? `${m[1]}/${m[2]}`.toLowerCase() : '';
+}
+
 module.exports = {
   STATUSES,
   PERSONAL_INFO,
@@ -139,6 +150,7 @@ module.exports = {
   save,
   newId,
   normalizeApp,
+  githubKey,
   listBackups,
   listApps: () => load().apps,
   getApp: (id) => load().apps.find((a) => a.id === id) || null,
@@ -151,6 +163,8 @@ module.exports = {
     data.apps.push(app);
     // 明示的に登録し直したものは「削除したので自動検出しない」リストから外す
     data.settings.ignoredPaths = (data.settings.ignoredPaths || []).filter((p) => !samePath(p, app.repoPath));
+    const key = githubKey(app.github);
+    if (key) data.settings.ignoredRepos = (data.settings.ignoredRepos || []).filter((k) => k !== key);
     save();
     history.append({ appId: app.id, appName: app.name, source, action: 'add' });
     return app;
@@ -180,6 +194,10 @@ module.exports = {
     if (app.repoPath && !(data.settings.ignoredPaths || []).some((p) => samePath(p, app.repoPath))) {
       data.settings.ignoredPaths = [...(data.settings.ignoredPaths || []), app.repoPath];
     }
+    const key = githubKey(app.github);
+    if (key && !(data.settings.ignoredRepos || []).includes(key)) {
+      data.settings.ignoredRepos = [...(data.settings.ignoredRepos || []), key];
+    }
     save();
     // 削除したアプリも、履歴の snapshot から手で戻せるように丸ごと残す
     history.append({ appId: id, appName: app.name, source, action: 'remove', snapshot: app });
@@ -193,10 +211,20 @@ module.exports = {
   },
 
   isIgnored: (repoPath) => (load().settings.ignoredPaths || []).some((p) => samePath(p, repoPath)),
+  isRepoIgnored: (key) => Boolean(key) && (load().settings.ignoredRepos || []).includes(key),
+
+  // GitHub の同じリポジトリを指している登録（無ければ null）
+  findByGithub(url) {
+    const key = githubKey(url);
+    if (!key) return null;
+    return load().apps.find((a) => githubKey(a.github) === key) || null;
+  },
 
   updateSettings(patch) {
     const data = load();
     data.settings = { ...data.settings, ...patch };
+    if ('githubAutoSync' in patch) data.settings.githubAutoSync = Boolean(patch.githubAutoSync);
+    if (patch.ignoredRepos) data.settings.ignoredRepos = [...new Set(patch.ignoredRepos.map((k) => String(k).toLowerCase()))];
     if (patch.scanRoots) {
       data.settings.scanRoots = [...new Set(patch.scanRoots.map((p) => String(p).trim()).filter(Boolean))];
     }

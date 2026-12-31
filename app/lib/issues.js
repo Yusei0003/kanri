@@ -19,8 +19,10 @@ function detect(app, { git = {}, runtime = {}, manifest = {}, account = null, ac
   const issues = [];
   const add = (level, code, message, action = null) => issues.push({ level, code, message, action });
 
+  // GitHub にだけあるアプリ（この Mac に取り込んでいない）は、行の「取り込む」で足りるので要対応には出さない
+  const githubOnly = !app.repoPath && Boolean(app.github);
   if (!app.repoPath) {
-    add('warn', 'no_folder', 'フォルダが登録されていません', 'edit');
+    if (!githubOnly) add('warn', 'no_folder', 'フォルダが登録されていません', 'edit');
   } else if (git.exists === false) {
     add('error', 'missing_folder', 'フォルダが見つかりません（移動・名前変更した？）', 'edit');
   }
@@ -38,7 +40,7 @@ function detect(app, { git = {}, runtime = {}, manifest = {}, account = null, ac
   if (app.url?.startsWith('file://') && !fileUrlExists(app.url)) {
     add('error', 'open_file_missing', '「開く」で開くファイルが見つかりません', 'edit');
   }
-  if (!app.startCommand && !app.url && !app.port && git.exists !== false) {
+  if (!githubOnly && !app.startCommand && !app.url && !app.port && git.exists !== false) {
     add('warn', 'no_launch', '起動コマンドも開くURLも未設定です', 'edit');
   }
 
