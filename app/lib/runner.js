@@ -2,9 +2,18 @@
 // 登録した起動コマンドを子プロセスとして動かし、状態とログを保持する。
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const path = require('node:path');
 
 const MAX_LOG_LINES = 400;
 const isWindows = process.platform === 'win32';
+
+// Mac アプリから起動すると PATH がほぼ空で npm などが見つからないため、よくある場所を足す
+function fullPath() {
+  const extra = [path.dirname(process.execPath), ...(isWindows ? [] : ['/opt/homebrew/bin', '/usr/local/bin'])];
+  return [...new Set([...(process.env.PATH || '').split(path.delimiter), ...extra])].filter(Boolean).join(path.delimiter);
+}
+
+const hasCommand = (name) => fullPath().split(path.delimiter).some((dir) => fs.existsSync(path.join(dir, name)));
 
 const procs = new Map(); // appId -> { child, pid, startedAt, exitedAt, exitCode, logs, command }
 
@@ -21,19 +30,20 @@ function isRunning(appId) {
   return Boolean(entry && entry.child && entry.exitedAt == null);
 }
 
-function start(app) {
+// command: ふだんの起動コマンドの代わりに動かすもの（部品の取り込みを先に行うときなど）
+function start(app, { command = app.startCommand } = {}) {
   if (isRunning(app.id)) return { ok: false, error: 'すでに起動しています' };
   if (!app.startCommand) return { ok: false, error: '起動コマンドが未設定です' };
   if (!app.repoPath || !fs.existsSync(app.repoPath)) {
     return { ok: false, error: `フォルダが見つかりません: ${app.repoPath}` };
   }
 
-  const env = { ...process.env };
+  const env = { ...process.env, PATH: fullPath() };
   if (app.port) env.PORT = String(app.port);
 
   let child;
   try {
-    child = spawn(app.startCommand, {
+    child = spawn(command, {
       cwd: app.repoPath,
       shell: true,
       env,
@@ -48,7 +58,7 @@ function start(app) {
   const entry = {
     child,
     pid: child.pid,
-    command: app.startCommand,
+    command,
     startedAt: new Date().toISOString(),
     exitedAt: null,
     exitCode: null,
@@ -56,7 +66,7 @@ function start(app) {
   };
   procs.set(app.id, entry);
 
-  pushLog(entry, 'system', `$ ${app.startCommand}  (cwd: ${app.repoPath})`);
+  pushLog(entry, 'system', `$ ${command}  (cwd: ${app.repoPath})`);
   child.stdout.on('data', (d) => pushLog(entry, 'stdout', d));
   child.stderr.on('data', (d) => pushLog(entry, 'stderr', d));
   child.on('error', (err) => pushLog(entry, 'system', `エラー: ${err.message}`));
@@ -160,4 +170,4 @@ function waitForAllStopped({ timeoutMs = 8000, graceMs = 2000 } = {}) {
   });
 }
 
-module.exports = { start, stop, state, logs, isRunning, stopAll, waitForAllStopped };
+module.exports = { hasCommand, start, stop, state, logs, isRunning, stopAll, waitForAllStopped };

@@ -5,7 +5,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 
 const store = require('./lib/store');
 const runner = require('./lib/runner');
@@ -17,6 +17,9 @@ const { exportCsv } = require('./lib/csv');
 const gitops = require('./lib/gitops');
 const templates = require('./lib/templates');
 const github = require('./lib/github');
+const credentials = require('./lib/credentials');
+const jobs = require('./lib/jobs');
+const launcher = require('./lib/launcher');
 const { scan, guessStartCommand, guessUrl, guessName, guessDescription } = require('./lib/scan');
 
 const PORT = Number(process.env.PORT) || 7788;
@@ -24,10 +27,10 @@ const HOST = '127.0.0.1'; // 外部からは接続できない
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 // いま動いている版と、フォルダにある版。「更新したのに開き直していない」ことに気づけるようにする。
+const KANRI_ROOT = path.join(__dirname, '..');
 async function codeVersion() {
-  const root = path.join(__dirname, '..');
-  if (fs.existsSync(path.join(root, '.git'))) {
-    const log = await gitops.run(['log', '-1', '--format=%h（%cs）'], { cwd: root, timeout: 5000 });
+  if (fs.existsSync(path.join(KANRI_ROOT, '.git'))) {
+    const log = await gitops.run(['log', '-1', '--format=%h（%cs）'], { cwd: KANRI_ROOT, timeout: 5000 });
     if (log.ok && log.stdout.trim()) return log.stdout.trim();
   }
   return 'ZIP 版';
@@ -68,15 +71,10 @@ function expandPath(value) {
 
 function normalizePaths(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
-  for (const key of ['repoPath', 'root']) {
+  for (const key of ['repoPath', 'root', 'path', 'downloadDir']) {
     if (typeof body[key] === 'string') body[key] = expandPath(body[key]);
   }
   if (Array.isArray(body.scanRoots)) body.scanRoots = body.scanRoots.map(expandPath);
-  if (Array.isArray(body.items)) {
-    for (const item of body.items) {
-      if (item && typeof item.repoPath === 'string') item.repoPath = expandPath(item.repoPath);
-    }
-  }
   return body;
 }
 
@@ -136,7 +134,9 @@ function openExternally(target) {
       ? ['open', [target]]
       : ['xdg-open', [target]];
   try {
-    spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', (err) => console.error(`[kanri] 開けませんでした: ${err.message}`));
+    child.unref();
     return true;
   } catch {
     return false;
@@ -145,16 +145,26 @@ function openExternally(target) {
 
 const appUrl = (app) => app.url || (app.port ? `http://localhost:${app.port}` : '');
 
+// Mac のフォルダ選択の画面を出す。選ばなければ ''。
+function chooseFolder(prompt) {
+  return new Promise((resolve) => {
+    execFile('osascript', ['-e', 'activate', '-e', `POSIX path of (choose folder with prompt "${prompt}")`],
+      { timeout: 10 * 60_000 }, (err, stdout) => resolve(err ? '' : expandPath(String(stdout))));
+  });
+}
+
 // ---------- kanri.json（アプリのフォルダ側の設定）との同期 ----------
 const manifestStates = new Map(); // appId -> { state, error, writeError }
 
 const folderExists = (app) => Boolean(app.repoPath) && fs.existsSync(app.repoPath);
 
-// 台帳の内容を kanri.json に書き出す。フォルダが無い・書けないときは要対応に出す。
-function persistManifest(app) {
+// 台帳の内容を kanri.json に書き出す。
+// 新しくファイルを作るのは、画面で内容を決めたとき（create）だけ。ダウンロードしただけのフォルダは変更しない。
+function persistManifest(app, { create = false } = {}) {
   if (!app || !folderExists(app)) return;
   const current = manifestStates.get(app.id) || {};
   if (current.state === 'broken') return; // 壊れたファイルは勝手に上書きしない（直してもらう）
+  if (!create && !fs.existsSync(path.join(app.repoPath, manifest.FILE_NAME))) return;
   try {
     if (manifest.write(app.repoPath, app)) git.invalidate(app.repoPath);
     manifestStates.set(app.id, { state: 'ok' });
@@ -164,7 +174,7 @@ function persistManifest(app) {
 }
 
 // kanri.json が台帳と違っていたら（GitHub から取り込んだ、手で直した等）kanri.json を正として取り込む。
-// 無ければ台帳から作る。どちらの場合も最後は台帳と kanri.json が一致した状態になる。
+// 読むだけで、ファイルは書き換えない（書き換えると、どのアプリにも「保存していない変更」ができてしまうため）。
 function syncManifest(app) {
   if (!folderExists(app)) return app;
   const read = manifest.read(app.repoPath);
@@ -173,11 +183,11 @@ function syncManifest(app) {
     return app;
   }
   manifestStates.set(app.id, { state: read.state });
+  if (read.state !== 'ok') return app;
   let current = app;
-  if (read.state === 'ok' && !manifest.sameAs(read.data, app, store.normalizeApp)) {
+  if (!manifest.sameAs(read.data, app, store.normalizeApp)) {
     current = store.updateApp(app.id, manifest.fromManifest(read.data, app.repoPath), { source: 'kanri.json' });
   }
-  persistManifest(current);
   return current;
 }
 
@@ -198,28 +208,6 @@ function withManifest(input) {
   return merged;
 }
 
-// GitHub との同期で「この Mac に無い」状態で登録されていたアプリ（またはフォルダが見つからなくなったアプリ）に、
-// 見つかったフォルダをつなぐ。同じアプリが2行にならないようにするため。つないだら更新後のアプリ、なければ null。
-// overwrite: 画面から登録したときは入力内容を優先、自動検出などでは空の項目だけ埋める。
-function linkToExisting(input, { source, overwrite = false }) {
-  if (!input.github || !input.repoPath) return null;
-  const existing = store.findByGithub(input.github);
-  if (!existing || folderExists(existing)) return null;
-  const patch = { repoPath: input.repoPath };
-  for (const [key, value] of Object.entries(input)) {
-    if (key === 'repoPath' || value == null || value === '') continue;
-    const current = existing[key];
-    const empty = current == null || current === '' || (Array.isArray(current) && current.length === 0);
-    if (overwrite || empty) patch[key] = value;
-  }
-  // 自動でつないだだけでは「確認済み」を取り消さない
-  if (!overwrite) delete patch.autoDetected;
-  manifestStates.delete(existing.id);
-  const updated = store.updateApp(existing.id, patch, { source });
-  git.invalidate(updated.repoPath);
-  return syncManifest(updated); // フォルダの kanri.json があればそちらを正とする
-}
-
 // 「開くURL」欄に index.html のようなファイル名や localhost:3000 だけを書いても開けるように直す
 function normalizeUrlInput(body, repoPath) {
   const url = typeof body.url === 'string' ? body.url.trim() : null;
@@ -229,37 +217,146 @@ function normalizeUrlInput(body, repoPath) {
   return body;
 }
 
+// いま動いている kanri 自身か（一覧にも出るので、二重にダウンロード・起動しないように見分ける）
+const selfReal = fs.realpathSync(KANRI_ROOT);
+function isSelf(app) {
+  if (!folderExists(app)) return false;
+  try { return fs.realpathSync(app.repoPath) === selfReal; } catch { return false; }
+}
+
 async function decorate(app) {
   const gitInfo = await git.info(app.repoPath);
   const runtime = runner.state(app.id);
   const manifestState = manifestStates.get(app.id) || {};
-  const account = store.accountFor(gitInfo.owner);
   return {
     ...app,
     runtime,
     git: gitInfo,
     effectiveUrl: appUrl(app),
+    onThisMac: folderExists(app),
+    isSelf: isSelf(app),
+    job: jobs.get(app.id),
     manifest: manifestState.state || 'unknown',
-    issues: issues.detect(app, {
-      git: gitInfo, runtime, manifest: manifestState, account,
-      accountCount: (store.getSettings().accounts || []).length,
-    }),
+    issues: issues.detect(app, { git: gitInfo, runtime, manifest: manifestState }),
   };
 }
 
-// アプリのリポジトリの持ち主に対応するアカウント設定（無ければ null）
-async function accountOfApp(app) {
-  return store.accountFor((await git.info(app.repoPath)).owner);
+// GitHub とやりとりするときのアカウント。登録していない持ち主のものは ''（git のふだんの設定に任せる）。
+async function loginOf(app) {
+  return store.accountFor((await git.info(app.repoPath)).owner)?.login || '';
 }
 
-// 新しく作る・取り込むときの置き場所は、監視フォルダのどれかに限る（どこにでも書けないように）
+// ダウンロードしたフォルダの置き場所。設定していなければ、見張っているフォルダか「書類/GitHub」にする。
+function downloadDir() {
+  const { downloadDir: chosen, scanRoots } = store.getSettings();
+  return chosen || (scanRoots || [])[0] || path.join(os.homedir(), 'Documents', 'GitHub');
+}
+
+// 新しく作る・ダウンロードするときの置き場所を決める。勝手な場所には書かない。
 function resolveRoot(root) {
-  const roots = store.getSettings().scanRoots || [];
-  const target = root || roots[0];
-  if (!target) return { error: '先に「設定」で監視フォルダを登録してください（作ったアプリの置き場所になります）' };
-  if (!roots.some((r) => path.resolve(r) === path.resolve(target))) return { error: '置き場所は監視フォルダから選んでください' };
-  if (!fs.existsSync(target)) return { error: `監視フォルダが見つかりません: ${target}` };
+  const usual = downloadDir();
+  const target = root || usual;
+  const allowed = [usual, ...(store.getSettings().scanRoots || [])];
+  if (!allowed.some((r) => path.resolve(r) === path.resolve(target))) return { error: '置き場所は「設定」のダウンロード先から選んでください' };
+  try {
+    fs.mkdirSync(target, { recursive: true });
+  } catch (err) {
+    return { error: `ダウンロード先のフォルダを作れませんでした: ${target}（${err.code || err.message}）。「設定」で別の場所を選んでください` };
+  }
+  if (!store.getSettings().downloadDir) store.updateSettings({ downloadDir: usual });
   return { root: target };
+}
+
+// すでにあるフォルダには絶対に重ねない。同じ名前があれば「repo-持ち主」「repo-2」…にする。
+function freeFolder(root, { owner, repo }) {
+  const names = [repo, `${repo}-${owner}`, ...Array.from({ length: 50 }, (_, i) => `${repo}-${i + 2}`)];
+  const name = names.find((n) => gitops.safeFolderName(n) && !fs.existsSync(path.join(root, n)));
+  if (!name) throw new Error('フォルダ名を決められませんでした');
+  return path.join(root, name);
+}
+
+const ownerOfApp = (app) => gitops.parseGithubUrl(app.github)?.owner || '';
+const loginError = (message, login) => Object.assign(new Error(message), { needLogin: login });
+
+const cloning = new Set(); // いまダウンロードしている途中のフォルダ
+
+// GitHub から clone して、置いた場所を返す。同じリポジトリのフォルダがもうあれば、それを使う。
+async function cloneRepo(parsed, { root, folder, onProgress } = {}) {
+  const usual = path.join(root, parsed.repo);
+  if (!folder && git.isRepo(usual)) {
+    const info = await git.info(usual, { force: true });
+    if (store.githubKey(info.githubUrl) === `${parsed.owner}/${parsed.repo}`.toLowerCase()) return { dest: usual, reused: true };
+  }
+  const dest = folder ? path.join(root, folder) : freeFolder(root, parsed);
+  if (fs.existsSync(dest)) throw new Error(`同じ名前のフォルダがすでにあります: ${dest}`);
+  const account = store.accountFor(parsed.owner);
+  cloning.add(path.resolve(dest));
+  const result = await gitops.clone(gitops.cloneUrlFor(parsed, account?.login), dest, { onProgress })
+    .finally(() => cloning.delete(path.resolve(dest)));
+  if (!result.ok) {
+    const reason = gitops.explainFailure(result.stderr, { login: account?.login || parsed.owner }) || result.stderr;
+    throw gitops.needsLogin(result.stderr)
+      ? loginError('ダウンロードするには GitHub へのログインが必要です', account?.login || parsed.owner)
+      : new Error(`ダウンロードできませんでした。\n${reason}`);
+  }
+  if (account) await gitops.setIdentity(dest, account);
+  return { dest, reused: false };
+}
+
+// 一覧の行に、ダウンロードしたフォルダをつなぐ。起動方法が分かっていなければ中身から推測する。
+function attachFolder(app, dest) {
+  manifestStates.delete(app.id);
+  const isWebUrl = /^https?:\/\//i.test(app.url) && !launcher.isLocal(app.url);
+  const local = guessUrl(dest);
+  const patch = { repoPath: dest, startCommand: app.startCommand || guessStartCommand(dest), autoDetected: false };
+  // ダウンロードしたら、公開ページではなく手元のものを開く
+  if (local) patch.url = local;
+  else if (isWebUrl || app.url.startsWith('file://')) patch.url = '';
+  if (!app.description) patch.description = guessDescription(dest);
+  const updated = store.updateApp(app.id, patch, { source: 'clone' });
+  git.invalidate(dest);
+  return syncManifest(updated);
+}
+
+async function downloadApp(app, job) {
+  const parsed = gitops.parseGithubUrl(app.github);
+  if (!parsed) throw new Error('GitHub の場所が分かりません');
+  const { root, error } = resolveRoot();
+  if (error) throw new Error(error);
+  const { dest, reused } = await cloneRepo(parsed, {
+    root, onProgress: (percent) => { job.message = `ダウンロード中… ${percent}%`; },
+  });
+  attachFolder(app, dest);
+  return reused
+    ? `「${app.name}」はすでにダウンロード済みでした（${shortPath(dest)}）`
+    : `「${app.name}」をダウンロードしました（${shortPath(dest)}）`;
+}
+
+// 画面に出すときは ~/Documents/… のように短くする
+const shortPath = (p) => (p.startsWith(os.homedir() + path.sep) ? `~${p.slice(os.homedir().length)}` : p);
+
+// 「開く」。中身が後から増えることがあるので、開き方が決まっていなければそのつど推測する。
+async function openApp(app, job) {
+  if (!folderExists(app)) {
+    if (!app.pagesUrl && !/^https?:/i.test(app.url)) throw new Error('この Mac にフォルダがありません。先にダウンロードしてください');
+    openExternally(app.pagesUrl || app.url);
+    return '';
+  }
+  let current = app;
+  const fileMissing = current.url.startsWith('file://') && !issues.fileUrlExists(current.url);
+  if (fileMissing || (!current.startCommand && !appUrl(current))) {
+    const patch = { url: guessUrl(current.repoPath), startCommand: current.startCommand || guessStartCommand(current.repoPath) };
+    current = store.updateApp(app.id, patch, { source: 'system' });
+  }
+  if (!current.startCommand && !appUrl(current)) {
+    openExternally(current.repoPath);
+    return '画面として開けるものが見つからなかったので、フォルダを開きました';
+  }
+  return launcher.launch(current, job, {
+    configuredUrl: appUrl(current),
+    open: openExternally,
+    onStarted: () => store.updateApp(app.id, { lastStartedAt: new Date().toISOString() }, { source: 'system' }),
+  });
 }
 
 // Mac ではターミナルを開いて、そのフォルダで claude を起動する
@@ -309,30 +406,125 @@ async function handleApi(req, res, url) {
   }
 
   if (resource === 'version' && method === 'GET') {
-    const [running, onDisk] = await Promise.all([runningVersion, codeVersion()]);
-    return json(res, 200, { running, onDisk, restartNeeded: running !== onDisk });
+    return json(res, 200, await versionInfo());
+  }
+
+  // 画面に必要なものを1回で返す
+  if (resource === 'state' && method === 'GET') {
+    return json(res, 200, {
+      apps: await listDecorated(),
+      accounts: (store.getSettings().accounts || []).map(({ login, name, email }) => ({ login, name, email })),
+      settings: { scanRoots: store.getSettings().scanRoots || [], downloadDir: downloadDir(), downloadDirShort: shortPath(downloadDir()) },
+      github: publicGithubState(),
+      version: await versionInfo(),
+      platform: process.platform,
+    });
+  }
+
+  // GitHub のアカウント名だけで始める。名前とメールは GitHub の公開情報から決める。
+  if (resource === 'connect' && method === 'POST') {
+    const { login: raw } = await readBody(req);
+    const login = String(raw || '').trim().replace(/^https?:\/\/(www\.)?github\.com\//i, '').replace(/^@/, '').split('/')[0];
+    if (!/^[A-Za-z0-9-]+$/.test(login)) return json(res, 400, { error: 'アカウント名は英数字とハイフンだけです（github.com/ のすぐ後ろの部分）' });
+    let user;
+    try {
+      user = await github.getUser(login);
+    } catch (err) {
+      return json(res, 400, { error: err.status === 404 ? `GitHub に「${login}」というアカウントは見つかりませんでした。つづりを確かめてください` : err.message });
+    }
+    addAccount(user);
+    githubSyncOnce({ force: true }).catch(() => {});
+    return json(res, 200, { ok: true, login: user.login });
+  }
+
+  // トークンでログインする（非公開のものを見る・ダウンロードする・保存するため）。トークンはキーチェーンにだけ入れる。
+  if (resource === 'login' && method === 'POST') {
+    const body = await readBody(req);
+    const token = String(body.token || '').trim();
+    if (!/^[A-Za-z0-9_]{20,}$/.test(token)) return json(res, 400, { error: 'トークンの形が違うようです。「ghp_」や「github_pat_」で始まる文字を、全部コピーして貼り付けてください' });
+    let user;
+    try {
+      user = await github.checkToken(token);
+    } catch (err) {
+      return json(res, 400, { error: err.status === 401 ? 'このトークンは使えませんでした。コピーし忘れた部分がないか、期限が切れていないか確かめてください' : err.message });
+    }
+    if (body.login && body.login.toLowerCase() !== user.login.toLowerCase()) {
+      return json(res, 400, { error: `このトークンは @${user.login} のものです。ブラウザの GitHub を @${body.login} に切り替えてから、トークンを作り直してください` });
+    }
+    if (!await credentials.saveToken(user.login, token)) {
+      return json(res, 500, { error: 'ログイン情報をこの Mac に保存できませんでした（キーチェーンが使えない状態です）' });
+    }
+    addAccount(user, { savedToken: true });
+    for (const app of store.listApps()) if (jobs.get(app.id)?.needLogin) jobs.clear(app.id);
+    githubSyncOnce({ force: true }).catch(() => {});
+    return json(res, 200, { ok: true, login: user.login });
+  }
+
+  // アカウントを外す。kanri で入れたログイン情報も消す（前からこの Mac にあったものには触らない）。
+  if (resource === 'accounts' && id && method === 'DELETE') {
+    const accounts = store.getSettings().accounts || [];
+    const account = store.accountFor(id);
+    if (!account) return json(res, 404, { error: 'アカウントが見つかりません' });
+    if (account.savedToken) await credentials.forgetToken(account.login);
+    store.updateSettings({ accounts: accounts.filter((a) => a !== account) });
+    delete githubState.accounts[account.login];
+    return json(res, 200, { ok: true });
+  }
+
+  if (resource === 'open-download-dir' && method === 'POST') {
+    const { root, error } = resolveRoot();
+    return error ? json(res, 400, { error }) : json(res, 200, { ok: openExternally(root) });
+  }
+
+  if (resource === 'choose-folder' && method === 'POST') {
+    if (process.platform !== 'darwin') return json(res, 400, { error: 'この PC ではフォルダの選択画面を出せません。場所を入力してください' });
+    return json(res, 200, { path: await chooseFolder('フォルダを選んでください') });
+  }
+
+  // この Mac にあるフォルダを一覧に足す。中に複数のアプリがあれば全部足し、以後も見張る。
+  if (resource === 'add-folder' && method === 'POST') {
+    const { path: dir } = await readBody(req);
+    if (!dir || !path.isAbsolute(dir)) return json(res, 400, { error: 'フォルダの場所を入れてください（例: ~/Documents/GitHub）' });
+    if (!fs.existsSync(dir)) return json(res, 400, { error: `フォルダが見つかりません: ${dir}` });
+    if (path.resolve(dir) === os.homedir()) return json(res, 400, { error: 'ホームフォルダ全体は広すぎるので、その中のフォルダを選んでください' });
+    const known = new Set(store.listApps().filter((a) => a.repoPath).map((a) => path.resolve(a.repoPath)));
+    const found = scan(dir);
+    // 一度外したものも、自分で選び直したのなら載せる
+    store.updateSettings({
+      scanRoots: git.isRepo(dir) ? store.getSettings().scanRoots : [...store.getSettings().scanRoots, dir],
+      ignoredPaths: (store.getSettings().ignoredPaths || []).filter((p) => !found.some((f) => path.resolve(f.repoPath) === path.resolve(p))),
+    });
+    for (const item of found) await registerFolder(item, known);
+    return json(res, 200, { found: found.length, paths: found.map((f) => f.repoPath) });
+  }
+
+  // kanri 自身を最新にする
+  if (resource === 'self-update' && method === 'POST') {
+    if (!fs.existsSync(path.join(KANRI_ROOT, '.git'))) return json(res, 400, { error: 'この kanri は ZIP でダウンロードしたもののため、自動では更新できません' });
+    const before = await codeVersion();
+    const result = await gitops.pull(KANRI_ROOT);
+    selfUpdate = { available: result.ok ? 0 : selfUpdate.available, checkedAt: new Date().toISOString() };
+    if (!result.ok) return json(res, 400, { error: `kanri を更新できませんでした。\n${result.error}` });
+    const after = await codeVersion();
+    return json(res, 200, { updated: before !== after, ...(await versionInfo()) });
+  }
+
+  if (resource === 'restart' && method === 'POST') {
+    json(res, 200, { ok: true });
+    setTimeout(() => shutdown({ restart: true }), 100);
+    return;
   }
 
   if (resource === 'shutdown' && method === 'POST') {
     json(res, 200, { ok: true });
     console.log('[kanri] 画面から終了が指示されました');
-    setTimeout(shutdown, 100);
+    setTimeout(() => shutdown(), 100);
     return;
   }
 
-  if (resource === 'apps' && !id) {
-    if (method === 'GET') {
-      return json(res, 200, { apps: await listDecorated() });
-    }
-    if (method === 'POST') {
-      const body = await readBody(req);
-      const input = withManifest(normalizeUrlInput(body, body.repoPath));
-      const linked = linkToExisting(input, { source: 'ui', overwrite: true });
-      if (linked) return json(res, 200, { app: await decorate(linked), linked: true });
-      const app = store.addApp(input, { source: 'ui' });
-      persistManifest(app);
-      return json(res, 201, { app: await decorate(app) });
-    }
+  // Mac アプリが、終了前に「起動中のアプリがあるか」を確かめるのに使う
+  if (resource === 'apps' && !id && method === 'GET') {
+    return json(res, 200, { apps: await listDecorated() });
   }
 
   // 台帳を Excel で開ける CSV として出力する（上司への報告・棚卸し用）
@@ -357,7 +549,8 @@ async function handleApi(req, res, url) {
       git.invalidate(updated.repoPath);
       // フォルダを付け替えた場合は新しいフォルダ側の状態から判定し直す
       if (updated.repoPath !== app.repoPath) manifestStates.delete(id);
-      persistManifest(updated);
+      // メモや TODO・固定・しまう、だけの変更では、アプリのフォルダにファイルを作らない
+      persistManifest(updated, { create: manifest.FIELDS.some((f) => f !== 'status' && f in body) });
       return json(res, 200, { app: await decorate(updated) });
     }
     if (method === 'DELETE') {
@@ -372,12 +565,41 @@ async function handleApi(req, res, url) {
     const app = store.getApp(id);
     if (!app) return json(res, 404, { error: 'アプリが見つかりません' });
 
-    if (action === 'start' && method === 'POST') {
-      const result = runner.start(app);
-      if (!result.ok) return json(res, 400, { error: result.error });
-      store.updateApp(id, { lastStartedAt: new Date().toISOString() }, { source: 'system' });
-      return json(res, 200, { ok: true, runtime: runner.state(id) });
+    // 時間のかかるものは裏で進め、様子は一覧（job）で知らせる
+    if (['download', 'pull', 'launch'].includes(action) && method === 'POST') {
+      if (jobs.isRunning(id)) return json(res, 409, { error: 'いま別の処理をしています。少し待ってください' });
+      if (action === 'launch' && isSelf(app)) return json(res, 400, { error: 'いま使っているこのアプリです' });
+      if (action === 'download') {
+        if (folderExists(app)) return json(res, 400, { error: 'すでにダウンロード済みです' });
+        jobs.run(id, 'download', 'ダウンロード中…', (job) => downloadApp(app, job));
+      } else if (action === 'pull') {
+        if (!git.isRepo(app.repoPath)) return json(res, 400, { error: 'この Mac にフォルダがありません' });
+        jobs.run(id, 'pull', '最新にしています…', async () => {
+          const login = await loginOf(app);
+          const result = await gitops.pull(app.repoPath, { login });
+          git.invalidate(app.repoPath);
+          if (!result.ok) throw result.needLogin ? loginError('最新にするには GitHub へのログインが必要です', login || ownerOfApp(app)) : new Error(result.error);
+          return `「${app.name}」を最新にしました`;
+        });
+      } else {
+        jobs.run(id, 'launch', '開いています…', (job) => openApp(app, job));
+      }
+      return json(res, 202, { ok: true, job: jobs.get(id) });
     }
+    // 失敗の表示を閉じる
+    if (action === 'dismiss' && method === 'POST') {
+      if (!jobs.isRunning(id)) jobs.clear(id);
+      return json(res, 200, { ok: true });
+    }
+    // GitHub にある別のブランチ（作業中の版）に切り替える
+    if (action === 'switch' && method === 'POST') {
+      const { newerBranch } = await git.info(app.repoPath, { force: true });
+      if (!newerBranch) return json(res, 400, { error: '切り替えられる新しい版はありません' });
+      const result = await gitops.switchBranch(app.repoPath, newerBranch.name);
+      git.invalidate(app.repoPath);
+      return result.ok ? json(res, 200, { ok: true, branch: newerBranch.name }) : json(res, 400, { error: result.error });
+    }
+
     if (action === 'stop' && method === 'POST') {
       const result = runner.stop(id);
       if (!result.ok) return json(res, 400, { error: result.error });
@@ -386,18 +608,9 @@ async function handleApi(req, res, url) {
     if (action === 'logs' && method === 'GET') {
       return json(res, 200, { logs: runner.logs(id), runtime: runner.state(id) });
     }
-    if (action === 'open' && method === 'POST') {
-      const target = appUrl(app);
-      if (!target) return json(res, 400, { error: 'URL もポートも未設定です' });
-      return json(res, 200, { ok: openExternally(target), url: target });
-    }
     if (action === 'reveal' && method === 'POST') {
       if (!app.repoPath || !fs.existsSync(app.repoPath)) return json(res, 400, { error: 'フォルダが見つかりません' });
       return json(res, 200, { ok: openExternally(app.repoPath) });
-    }
-    if (action === 'refresh' && method === 'POST') {
-      git.invalidate(app.repoPath);
-      return json(res, 200, { app: await decorate(app) });
     }
     if (action === 'history' && method === 'GET') {
       return json(res, 200, { history: history.list({ appId: id, limit: 100 }) });
@@ -423,37 +636,18 @@ async function handleApi(req, res, url) {
     if (action === 'save' && method === 'POST') {
       if (!git.isRepo(app.repoPath)) return json(res, 400, { error: 'git で管理されていないフォルダです' });
       const { message, push = true } = await readBody(req);
-      const account = await accountOfApp(app);
+      const info = await git.info(app.repoPath);
+      const account = store.accountFor(info.owner);
       const result = await gitops.save(app.repoPath, {
         message: String(message || '').trim() || `kanri から保存（${new Date().toLocaleString('ja-JP')}）`,
         push: Boolean(push),
         identity: account,
+        login: account?.login,
       });
       git.invalidate(app.repoPath);
       const log = result.steps.map((st) => `$ git ${st.step}\n${st.stdout}${st.stderr}`.trim()).join('\n\n');
-      if (!result.ok) return json(res, 400, { error: result.error, log });
+      if (!result.ok) return json(res, 400, { error: result.error, log, needLogin: result.needLogin ? account?.login || info?.owner || '' : undefined });
       return json(res, 200, { ok: true, pushed: result.pushed, note: result.note || '', log, app: await decorate(app) });
-    }
-
-    // このリポジトリでコミットする人を、アカウント設定に合わせる
-    if (action === 'fix-identity' && method === 'POST') {
-      const account = await accountOfApp(app);
-      if (!account?.email) return json(res, 400, { error: 'このリポジトリの持ち主のアカウントが設定にありません' });
-      await gitops.setIdentity(app.repoPath, account);
-      git.invalidate(app.repoPath);
-      return json(res, 200, { ok: true, app: await decorate(app) });
-    }
-
-    // GitHub の URL にログイン名を入れ、どのアカウントで送るかを決める
-    if (action === 'fix-remote' && method === 'POST') {
-      const info = await git.info(app.repoPath, { force: true });
-      const account = store.accountFor(info.owner);
-      const parsed = gitops.parseGithubUrl(info.remote);
-      if (!account || !parsed) return json(res, 400, { error: 'GitHub の URL かアカウント設定が見つかりません' });
-      const result = await gitops.run(['remote', 'set-url', 'origin', gitops.cloneUrlFor(parsed, account.login)], { cwd: app.repoPath });
-      if (!result.ok) return json(res, 400, { error: result.stderr || '変更できませんでした' });
-      git.invalidate(app.repoPath);
-      return json(res, 200, { ok: true, app: await decorate(app) });
     }
 
     if (action === 'claude' && method === 'POST') {
@@ -463,72 +657,26 @@ async function handleApi(req, res, url) {
     }
   }
 
-  if (resource === 'scan' && method === 'POST') {
-    const { root } = await readBody(req);
-    if (!root) return json(res, 400, { error: 'フォルダを指定してください' });
-    if (!fs.existsSync(root)) return json(res, 400, { error: `フォルダが見つかりません: ${root}` });
-    const known = new Set(store.listApps().filter((a) => a.repoPath).map((a) => path.resolve(a.repoPath)));
-    const found = scan(root).map((f) => ({ ...f, registered: known.has(path.resolve(f.repoPath)) }));
-    return json(res, 200, { found });
-  }
-
-  // 登録フォームでフォルダのパスから名前・起動コマンドなどを推測する（手入力を減らすため）。
-  if (resource === 'probe' && method === 'POST') {
-    const { repoPath } = await readBody(req);
-    if (!repoPath) return json(res, 400, { error: 'フォルダを指定してください' });
-    if (!fs.existsSync(repoPath)) return json(res, 400, { error: `フォルダが見つかりません: ${repoPath}` });
-    const info = await git.info(repoPath, { force: true });
-    // kanri.json があれば推測よりそちらを優先する
-    return json(res, 200, withManifest({
-      repoPath,
-      preferManifest: true,
-      name: guessName(repoPath),
-      description: guessDescription(repoPath),
-      startCommand: guessStartCommand(repoPath),
-      url: guessUrl(repoPath),
-      github: info.githubUrl || '',
-    }));
-  }
-
-  // GitHub から取り込む（clone して台帳に登録）。別アカウントのリポジトリにも対応する。
+  // URL を指定してダウンロードする（ほかの人のリポジトリなど、一覧に無いもの）
   if (resource === 'clone' && method === 'POST') {
     const body = await readBody(req);
     const parsed = gitops.parseGithubUrl(body.url);
     if (!parsed) return json(res, 400, { error: 'GitHub の URL を入れてください（例: https://github.com/アカウント/リポジトリ）' });
     const { root, error } = resolveRoot(body.root);
     if (error) return json(res, 400, { error });
-    const folder = gitops.safeFolderName(body.folder || parsed.repo);
-    if (!folder) return json(res, 400, { error: 'フォルダ名に使えない文字が入っています' });
-    const dest = path.join(root, folder);
-    if (fs.existsSync(dest)) return json(res, 400, { error: `同じ名前のフォルダがすでにあります: ${dest}` });
-
-    const account = store.accountFor(parsed.owner);
-    const result = await gitops.clone(gitops.cloneUrlFor(parsed, account?.login), dest);
-    if (!result.ok) {
-      return json(res, 400, {
-        error: `取り込めませんでした。\n${gitops.explainFailure(result.stderr, { login: account?.login || parsed.owner }) || result.stderr.trim()}`,
-        log: result.stderr,
-      });
+    const folder = body.folder ? gitops.safeFolderName(body.folder) : '';
+    if (body.folder && !folder) return json(res, 400, { error: 'フォルダ名に使えない文字が入っています' });
+    const url = `https://github.com/${parsed.owner}/${parsed.repo}`;
+    const existing = store.findByGithub(url);
+    if (existing && folderExists(existing)) return json(res, 400, { error: `すでにダウンロード済みです: ${shortPath(existing.repoPath)}` });
+    let dest;
+    try {
+      ({ dest } = await cloneRepo(parsed, { root, folder }));
+    } catch (err) {
+      return json(res, 400, { error: err.message, needLogin: err.needLogin });
     }
-    if (account) await gitops.setIdentity(dest, account);
-
-    const info = await git.info(dest, { force: true });
-    const input = withManifest({
-      name: guessName(dest),
-      description: guessDescription(dest),
-      repoPath: dest,
-      startCommand: guessStartCommand(dest),
-      url: guessUrl(dest),
-      github: info.githubUrl || '',
-      status: 'developing',
-      preferManifest: true,
-    });
-    // GitHub との同期で登録済みのアプリなら、その行にフォルダをつなぐ
-    const linked = linkToExisting({ ...input, url: guessUrl(dest) || input.url }, { source: 'clone' });
-    if (linked) return json(res, 200, { app: await decorate(linked), linked: true });
-    const app = store.addApp(input, { source: 'clone' });
-    persistManifest(app);
-    return json(res, 201, { app: await decorate(app) });
+    const app = existing || store.addApp({ name: guessName(dest), github: url, status: 'developing' }, { source: 'clone' });
+    return json(res, existing ? 200 : 201, { app: await decorate(attachFolder(app, dest)), linked: Boolean(existing) });
   }
 
   // 新しいアプリのフォルダを作り、git の管理と Claude Code 向けのひな形まで済ませる
@@ -558,36 +706,21 @@ async function handleApi(req, res, url) {
       url: guessUrl(dest),
       status: 'idea',
     }, { source: 'create' });
-    persistManifest(app);
+    persistManifest(app, { create: true });
     if (body.openClaude) openClaudeInTerminal(dest);
     return json(res, 201, { app: await decorate(app) });
-  }
-
-  if (resource === 'import' && method === 'POST') {
-    const { items } = await readBody(req);
-    const known = new Set(store.listApps().filter((a) => a.repoPath).map((a) => path.resolve(a.repoPath)));
-    const added = [];
-    for (const item of items || []) {
-      if (!item?.repoPath || known.has(path.resolve(item.repoPath))) continue;
-      const info = await git.info(item.repoPath, { force: true });
-      const input = withManifest({
-        ...item, github: info.githubUrl || '', status: 'developing', preferManifest: true,
-      });
-      let app = linkToExisting(input, { source: 'scan' });
-      if (!app) {
-        app = store.addApp(input, { source: 'scan' });
-        persistManifest(app);
-      }
-      added.push(app);
-      known.add(path.resolve(item.repoPath));
-    }
-    return json(res, 200, { added: await Promise.all(added.map(decorate)) });
   }
 
   if (resource === 'settings') {
     if (method === 'GET') return json(res, 200, { settings: store.getSettings() });
     if (method === 'PUT' || method === 'PATCH') {
       const body = await readBody(req);
+      if (body.downloadDir) {
+        if (!path.isAbsolute(body.downloadDir)) return json(res, 400, { error: 'フォルダの場所を「~/Documents/GitHub」のように入れてください' });
+        try { fs.mkdirSync(body.downloadDir, { recursive: true }); } catch (err) {
+          return json(res, 400, { error: `そのフォルダは使えませんでした（${err.code || err.message}）` });
+        }
+      }
       const settings = store.updateSettings(body);
       // 監視フォルダを追加した直後は、次の定期スキャン（最大5分後）を待たせない。
       if (body.scanRoots) await autoScanOnce();
@@ -603,6 +736,7 @@ async function handleApi(req, res, url) {
     return json(res, 200, publicGithubState());
   }
   if (resource === 'github' && id === 'sync' && method === 'POST') {
+    git.invalidateAll(); // この Mac での変更も見直す
     await githubSyncOnce({ force: true });
     return json(res, 200, publicGithubState());
   }
@@ -638,6 +772,37 @@ server.listen(PORT, HOST, () => {
 // 「構想」ステータスで自動登録する。毎回手動で登録する手間をなくすための仕組み。
 const AUTO_SCAN_INTERVAL_MS = 5 * 60 * 1000;
 
+// 見つけたフォルダを一覧に足す。新しい行が増えたら true。
+async function registerFolder(found, known) {
+  const resolved = path.resolve(found.repoPath);
+  if (known.has(resolved) || store.isIgnored(resolved)) return false; // 外したものは復活させない
+  if (cloning.has(resolved)) return false; // ダウンロードの途中。終わったときに自分で行につながる
+  known.add(resolved); // 同じスキャン内で二重登録しない
+
+  const info = await git.info(found.repoPath, { force: true });
+  // kanri.json があるのは以前 kanri で管理していたアプリ。その設定のまま「確認済み」で戻す。
+  const restored = manifest.read(found.repoPath).state === 'ok';
+  const input = withManifest({
+    name: found.name,
+    description: found.description || '',
+    repoPath: found.repoPath,
+    startCommand: found.startCommand,
+    url: found.url || '',
+    status: 'idea',
+    autoDetected: !restored,
+    github: info.githubUrl || '',
+    preferManifest: true,
+  });
+  // GitHub との同期で先に登録されていたら、その行にフォルダをつなぐ
+  const existing = input.github && store.findByGithub(input.github);
+  if (existing && !folderExists(existing)) {
+    attachFolder(existing, found.repoPath);
+    return false;
+  }
+  store.addApp(input, { source: restored ? 'kanri.json' : 'auto-scan' });
+  return true;
+}
+
 async function autoScanOnce() {
   const { scanRoots } = store.getSettings();
   if (!scanRoots?.length) return;
@@ -647,29 +812,7 @@ async function autoScanOnce() {
   for (const root of scanRoots) {
     if (!fs.existsSync(root)) continue;
     for (const found of scan(root)) {
-      const resolved = path.resolve(found.repoPath);
-      if (known.has(resolved) || store.isIgnored(resolved)) continue; // 削除したものは復活させない
-      known.add(resolved); // 同じスキャン内で二重登録しない
-
-      const info = await git.info(found.repoPath, { force: true });
-      // kanri.json があるのは以前 kanri で管理していたアプリ。その設定のまま「確認済み」で戻す。
-      const restored = manifest.read(found.repoPath).state === 'ok';
-      const input = withManifest({
-        name: found.name,
-        description: found.description || '',
-        repoPath: found.repoPath,
-        startCommand: found.startCommand,
-        url: found.url || '',
-        status: 'idea',
-        autoDetected: !restored,
-        github: info.githubUrl || '',
-        preferManifest: true,
-      });
-      // GitHub との同期で先に登録されていたら、その行にフォルダをつなぐ
-      if (linkToExisting(input, { source: 'auto-scan' })) continue;
-      const app = store.addApp(input, { source: restored ? 'kanri.json' : 'auto-scan' });
-      persistManifest(app);
-      addedCount++;
+      if (await registerFolder(found, known)) addedCount++;
     }
   }
   if (addedCount > 0) console.log(`[kanri] 監視フォルダから ${addedCount} 件を自動検出して登録しました`);
@@ -698,7 +841,7 @@ function newAppFromGithub(repo, data) {
   const fromFile = data ? manifest.fromManifest(data, '') : {};
   // フォルダの中のファイル（index.html など）や localhost は、この Mac に取り込むまで開けない
   const fileUrl = typeof data?.url === 'string' ? data.url : '';
-  const url = repo.pagesUrl || (/^https?:\/\//i.test(fileUrl) && !isLocalUrl(fileUrl) ? fileUrl : '');
+  const url = /^https?:\/\//i.test(fileUrl) && !isLocalUrl(fileUrl) ? fileUrl : '';
   return {
     ...fromFile,
     name: fromFile.name || repo.name,
@@ -706,6 +849,7 @@ function newAppFromGithub(repo, data) {
     url,
     repoPath: '',
     github: repo.htmlUrl,
+    pagesUrl: repo.pagesUrl || '',
     visibility: repo.private ? 'private' : 'public',
     githubPushedAt: repo.pushedAt,
     status: repo.archived ? 'archived' : fromFile.status || 'idea',
@@ -714,9 +858,9 @@ function newAppFromGithub(repo, data) {
 }
 
 async function syncAccount(login, known) {
-  const { repos, withPrivate, token } = await github.listRepos(login);
+  const { repos, withPrivate, expired, token } = await github.listRepos(login);
   const own = repos.filter((r) => !r.fork);
-  let added = 0;
+  const fresh = [];
   for (const repo of own) {
     const existing = known.get(repo.key);
     if (existing) {
@@ -727,20 +871,85 @@ async function syncAccount(login, known) {
       if (existing.githubPushedAt !== repo.pushedAt) patch.githubPushedAt = repo.pushedAt;
       if (!existing.github) patch.github = repo.htmlUrl;
       if (!existing.description && repo.description) patch.description = repo.description;
-      if (!existing.repoPath && !existing.url && repo.pagesUrl) patch.url = repo.pagesUrl;
+      if ((existing.pagesUrl || '') !== (repo.pagesUrl || '')) patch.pagesUrl = repo.pagesUrl || '';
       if (Object.keys(patch).length) store.updateApp(existing.id, patch, { source: 'github' });
       continue;
     }
-    if (store.isRepoIgnored(repo.key)) continue; // 台帳から削除したものは復活させない
-    const app = store.addApp(newAppFromGithub(repo, await github.readManifest(repo, token)), { source: 'github' });
-    known.set(repo.key, app);
-    added++;
+    if (store.isRepoIgnored(repo.key)) continue; // 一覧から外したものは復活させない
+    fresh.push(repo);
   }
-  return { count: own.length, withPrivate, added };
+  // kanri.json の有無を見るのは1件ずつの通信になるので、いくつか並べて進める
+  const manifests = new Map();
+  await inParallel(fresh, 6, async (repo) => { manifests.set(repo.key, await github.readManifest(repo, token)); });
+  for (const repo of fresh) {
+    known.set(repo.key, store.addApp(newAppFromGithub(repo, manifests.get(repo.key)), { source: 'github' }));
+  }
+  // kanri 自身は、いま動いているフォルダにつないでおく
+  const selfKey = store.githubKey((await git.info(KANRI_ROOT)).githubUrl);
+  const self = selfKey && store.listApps().find((a) => store.githubKey(a.github) === selfKey);
+  if (self && !folderExists(self)) store.updateApp(self.id, { repoPath: KANRI_ROOT }, { source: 'system' });
+  // GitHub から消えた（名前が変わった）もので、この Mac にも無く、書き込みもしていない行は片づける
+  const alive = new Set(repos.map((r) => r.key));
+  for (const app of store.listApps().filter((a) => !a.repoPath && a.github)) {
+    const key = store.githubKey(app.github);
+    if (!key.startsWith(`${login.toLowerCase()}/`) || alive.has(key) || app.notes || app.todos.length) continue;
+    if (withPrivate || app.visibility === 'public') store.removeApp(app.id, { source: 'github', ignore: false });
+  }
+  return { count: own.length, withPrivate, expired, added: fresh.length };
 }
 
+async function inParallel(items, limit, fn) {
+  const queue = [...items];
+  await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, async () => {
+    while (queue.length) await fn(queue.shift());
+  }));
+}
+
+// この Mac にあるものについて、GitHub に新しい内容が無いか見ておく（ファイルは変えない）。
+// 前に見たときから GitHub 側が動いていないものは飛ばす。
+const fetchedAt = new Map(); // appId -> そのときの githubPushedAt
+async function checkForUpdates() {
+  const targets = store.listApps().filter((a) => a.githubPushedAt && fetchedAt.get(a.id) !== a.githubPushedAt
+    && git.isRepo(a.repoPath) && !jobs.isRunning(a.id));
+  await inParallel(targets, 4, async (app) => {
+    const result = await gitops.fetch(app.repoPath, { login: await loginOf(app) });
+    if (result.ok) fetchedAt.set(app.id, app.githubPushedAt);
+    git.invalidate(app.repoPath);
+  });
+}
+
+function addAccount(user, { savedToken = false } = {}) {
+  const accounts = store.getSettings().accounts || [];
+  const old = store.accountFor(user.login);
+  store.updateSettings({
+    accounts: [...accounts.filter((a) => a !== old), {
+      login: user.login, name: old?.name || user.name, email: old?.email || user.email, savedToken: savedToken || old?.savedToken,
+    }],
+  });
+}
+
+// ---------- kanri 自身の更新 ----------
+let selfUpdate = { available: 0, checkedAt: null };
+async function checkSelfUpdate() {
+  if (process.env.KANRI_NO_UPDATE_CHECK === '1' || !fs.existsSync(path.join(KANRI_ROOT, '.git'))) return;
+  const fetched = await gitops.fetch(KANRI_ROOT);
+  if (!fetched.ok) return;
+  const count = await gitops.run(['rev-list', '--count', 'HEAD..@{upstream}'], { cwd: KANRI_ROOT });
+  selfUpdate = { available: count.ok ? Number(count.stdout) || 0 : 0, checkedAt: new Date().toISOString() };
+}
+
+async function versionInfo() {
+  const [running, onDisk] = await Promise.all([runningVersion, codeVersion()]);
+  return { running, onDisk, restartNeeded: running !== onDisk, updateAvailable: selfUpdate.available > 0 };
+}
+
+// まだアカウントを入れていないとき、この kanri 自体を置いているアカウントを候補として出す
+let suggestedLogin = '';
+git.info(KANRI_ROOT).then((info) => { suggestedLogin = info.owner || ''; }).catch(() => {});
+
 function githubSyncOnce({ force = false } = {}) {
-  if (githubState.running) return githubState.running;
+  // アカウントを足した直後など、いまの確認に含まれないものがあるときは、終わってからもう一度見る
+  if (githubState.running) return force ? githubState.running.then(() => githubSyncOnce({ force })) : githubState.running;
   const { accounts, githubAutoSync } = store.getSettings();
   if (!accounts?.length || (!force && githubAutoSync === false)) return Promise.resolve(githubState);
   githubState.running = (async () => {
@@ -756,6 +965,7 @@ function githubSyncOnce({ force = false } = {}) {
         console.error(`[kanri] GitHub（@${login}）を読めませんでした:`, err.message);
       }
     }
+    await checkForUpdates();
     githubState.lastRunAt = new Date().toISOString();
     if (total > 0) console.log(`[kanri] GitHub から ${total} 件を登録しました`);
     return githubState;
@@ -767,13 +977,17 @@ const publicGithubState = () => ({
   running: Boolean(githubState.running),
   lastRunAt: githubState.lastRunAt,
   accounts: githubState.accounts,
+  suggestedLogin,
 });
 
 // 先にこの Mac のフォルダを登録してから GitHub を見る（同じアプリが「この Mac に無い」で入らないように）
 async function backgroundRefresh() {
   await autoScanOnce().catch((err) => console.error('[kanri] 自動スキャンに失敗しました:', err.message));
   if (!githubState.lastRunAt || Date.now() - Date.parse(githubState.lastRunAt) >= GITHUB_SYNC_INTERVAL_MS - 1000) {
-    await githubSyncOnce().catch((err) => console.error('[kanri] GitHub との同期に失敗しました:', err.message));
+    await Promise.all([
+      githubSyncOnce().catch((err) => console.error('[kanri] GitHub との同期に失敗しました:', err.message)),
+      checkSelfUpdate().catch(() => {}),
+    ]);
   }
 }
 
@@ -781,7 +995,7 @@ backgroundRefresh();
 setInterval(backgroundRefresh, AUTO_SCAN_INTERVAL_MS).unref();
 
 let shuttingDown = false;
-async function shutdown() {
+async function shutdown({ restart = false } = {}) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log('[kanri] 起動中のアプリを停止して終了します');
@@ -789,9 +1003,16 @@ async function shutdown() {
   runner.stopAll();
   const { stopped, remaining } = await runner.waitForAllStopped();
   if (!stopped) console.error(`[kanri] ${remaining}件のプロセスを停止できませんでした`);
+  if (restart) {
+    // 同じ場所・同じ設定で新しい版を立ち上げ直す（画面は開いたまま、つながり直すのを待っている）
+    server.closeAllConnections();
+    spawn(process.execPath, [path.join(__dirname, 'server.js')], {
+      detached: true, stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, KANRI_NO_OPEN: '1' },
+    }).unref();
+  }
   process.exit(stopped ? 0 : 1);
 }
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, shutdown);
+  process.on(signal, () => shutdown());
 }

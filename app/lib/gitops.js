@@ -1,21 +1,26 @@
 'use strict';
 // kanri の画面から行う git 操作（取り込み・新規作成・コミット・GitHub への送信）。
 // どれもシェルを通さず引数の配列で git を呼ぶ（パスやメッセージに記号があっても安全なように）。
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
 // パスワードを聞かれても画面からは答えられないので、待たずにすぐ失敗させる。
 // Mac のキーチェーンに保存済みの認証情報は今までどおり使われる。
+const credentials = require('./credentials');
+
 const NO_PROMPT_ENV = {
   GIT_TERMINAL_PROMPT: '0',
   GCM_INTERACTIVE: 'never',
   ...(process.env.GIT_SSH_COMMAND ? {} : { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' }),
 };
 
-function run(args, { cwd, timeout = 120_000 } = {}) {
+// login: GitHub とやりとりするアカウント。キーチェーンに複数のアカウントがあっても取り違えないように指定する。
+const loginArgs = (login) => (login ? ['-c', `credential.https://github.com.username=${login}`] : []);
+
+function run(args, { cwd, login, timeout = 120_000 } = {}) {
   return new Promise((resolve) => {
-    execFile('git', args, {
+    execFile('git', [...credentials.helper(), ...loginArgs(login), ...args], {
       cwd, timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, ...NO_PROMPT_ENV },
     }, (err, stdout, stderr) => {
@@ -56,14 +61,16 @@ function isDirectChild(parent, child) {
   return path.dirname(path.resolve(child)) === path.resolve(parent);
 }
 
-// GitHub 認証で失敗したときに、何をすればいいかを日本語で添える
+// ログインしていない・権限が足りないことによる失敗か
+const needsLogin = (stderr) => /Authentication failed|could not read (Username|Password)|terminal prompts disabled|returned error: 40[13]|Permission to .* denied|Repository not found|Permission denied \(publickey\)/i.test(stderr || '');
+
+// GitHub とのやりとりに失敗したときに、何をすればいいかを日本語で添える
 function explainFailure(stderr, { login } = {}) {
   const text = stderr || '';
-  if (/Authentication failed|could not read Username|terminal prompts disabled|403|Permission to .* denied|Repository not found|Permission denied \(publickey\)/i.test(text)) {
+  if (needsLogin(text)) {
     return [
       'GitHub にログインできませんでした（非公開リポジトリか、別のアカウントの権限が必要です）。',
-      `ターミナルで一度だけ ${login ? `「${login}」アカウントの` : ''}認証を済ませると、次からは kanri から操作できます。`,
-      'README の「別のアカウントのアプリ」を見てください。',
+      `「設定」から ${login ? `@${login} で` : ''}ログインすると、できるようになります。`,
     ].join('\n');
   }
   if (/Could not resolve host|Failed to connect|timed out/i.test(text)) {
@@ -99,7 +106,7 @@ async function status(repoPath) {
 
 // 変更をすべてコミットし、必要なら GitHub に送る。
 // identity を渡すとこのコミットだけその名前・メールで記録する（アカウント別の設定用）。
-async function save(repoPath, { message, push = true, identity = null } = {}) {
+async function save(repoPath, { message, push = true, identity = null, login } = {}) {
   const steps = [];
   const idArgs = identity?.name && identity?.email
     ? ['-c', `user.name=${identity.name}`, '-c', `user.email=${identity.email}`]
@@ -117,7 +124,7 @@ async function save(repoPath, { message, push = true, identity = null } = {}) {
       return {
         ok: false, steps,
         error: noIdentity
-          ? 'コミットする人の名前・メールが未設定です。設定 →「GitHub アカウント」で登録してください。'
+          ? '記録に残す名前とメールが未設定です。「設定」に GitHub のアカウントを登録してください。'
           : 'コミットできませんでした',
       };
     }
@@ -127,17 +134,80 @@ async function save(repoPath, { message, push = true, identity = null } = {}) {
   if (!before.remote) return { ok: true, steps, pushed: false, note: 'GitHub が未登録なので、この Mac の中にだけ記録しました。' };
 
   const pushArgs = before.upstream ? ['push'] : ['push', '-u', 'origin', 'HEAD'];
-  const pushed = await run(pushArgs, { cwd: repoPath });
+  let pushed = await run(pushArgs, { cwd: repoPath, login });
   steps.push({ step: 'push', ...pushed });
+  // GitHub の方が先に進んでいたら、その上に自分の変更を載せ直して、もう一度だけ送る
+  if (!pushed.ok && /fetch first|non-fast-forward|\[rejected\]/i.test(pushed.stderr)) {
+    await fetch(repoPath, { login });
+    const rebased = await run([...idArgs, 'rebase', '@{upstream}'], { cwd: repoPath });
+    steps.push({ step: 'rebase', ...rebased });
+    if (!rebased.ok) {
+      await run(['rebase', '--abort'], { cwd: repoPath });
+      return { ok: false, steps, committed: before.files.length > 0, error: 'GitHub でも同じところが変更されていたため、送れませんでした。この Mac の変更は記録済みで、消えていません。Claude Code に「GitHub の最新を取り込んで送って」と頼んでください。' };
+    }
+    pushed = await run(pushArgs, { cwd: repoPath, login });
+    steps.push({ step: 'push', ...pushed });
+  }
   if (!pushed.ok) {
-    return { ok: false, steps, committed: before.files.length > 0, error: `GitHub に送れませんでした。${explainFailure(pushed.stderr) ? `\n${explainFailure(pushed.stderr)}` : ''}` };
+    return { ok: false, steps, needLogin: needsLogin(pushed.stderr), committed: before.files.length > 0, error: `GitHub に送れませんでした。${explainFailure(pushed.stderr) ? `\n${explainFailure(pushed.stderr)}` : ''}` };
   }
   return { ok: true, steps, pushed: true };
 }
 
-async function clone(url, dest) {
-  const result = await run(['clone', '--', url, dest], { timeout: 300_000 });
-  return result;
+// ダウンロード（clone）。onProgress には 0〜100 の数字が来る。
+function clone(url, dest, { onProgress } = {}) {
+  return new Promise((resolve) => {
+    let stderr = '';
+    const child = spawn('git', [...credentials.helper(), 'clone', '--progress', '--', url, dest], {
+      env: { ...process.env, ...NO_PROMPT_ENV }, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    const timer = setTimeout(() => child.kill('SIGTERM'), 60 * 60_000);
+    child.stderr.on('data', (chunk) => {
+      const text = String(chunk);
+      const percent = [...text.matchAll(/Receiving objects:\s+(\d+)%/g)].at(-1);
+      if (percent) onProgress?.(Number(percent[1]));
+      // 進み具合の行（%）は失敗の説明に要らない
+      stderr += text.split(/[\r\n]+/).filter((l) => l && !/\d+% \(|^remote: (Enumerating|Counting|Compressing|Total)/.test(l)).join('\n') + '\n';
+      stderr = stderr.slice(-4000);
+    });
+    child.on('error', (err) => { clearTimeout(timer); resolve({ ok: false, stdout: '', stderr: err.message }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ ok: code === 0, stdout: '', stderr: stderr.trim() }); });
+  });
+}
+
+// GitHub の様子を見るだけ（手元のファイルは変えない）
+const fetch = (repoPath, { login } = {}) => run(['fetch', '--quiet', 'origin'], { cwd: repoPath, login, timeout: 25_000 });
+
+// GitHub の新しい内容を取り込む。手元の変更とぶつかるときは何も変えずに失敗する。
+async function pull(repoPath, { login } = {}) {
+  const fetched = await fetch(repoPath, { login });
+  if (!fetched.ok) {
+    return { ok: false, needLogin: needsLogin(fetched.stderr), error: explainFailure(fetched.stderr, { login }) || 'GitHub から読めませんでした' };
+  }
+  const merged = await run(['merge', '--ff-only', '@{upstream}'], { cwd: repoPath });
+  if (merged.ok) return { ok: true };
+  const text = `${merged.stderr}${merged.stdout}`;
+  if (/would be overwritten|local changes/i.test(text)) {
+    return { ok: false, error: 'この Mac で変更したファイルが、GitHub でも変わっています。「⋯」の「GitHub に保存」を試すか、Claude Code に「GitHub の最新を取り込んで」と頼んでください（何も上書きしていません）' };
+  }
+  if (/fast-forward|diverg/i.test(text)) {
+    return { ok: false, error: 'この Mac と GitHub の両方で変更されています。Claude Code に「GitHub の最新を取り込んで」と頼んでください（何も上書きしていません）' };
+  }
+  return { ok: false, error: `最新にできませんでした。\n${text.trim()}` };
+}
+
+// GitHub にある別のブランチに切り替える（手元に変更が残っているときは何もしない）
+async function switchBranch(repoPath, branch) {
+  const exists = await run(['show-ref', '--verify', '--quiet', `refs/remotes/origin/${branch}`], { cwd: repoPath });
+  if (!exists.ok) return { ok: false, error: `「${branch}」が見つかりませんでした` };
+  const result = await run(['switch', branch], { cwd: repoPath });
+  if (result.ok) return { ok: true };
+  return {
+    ok: false,
+    error: /would be overwritten|local changes/i.test(result.stderr)
+      ? 'この Mac で変更したファイルがあるため、切り替えられませんでした。先に「GitHub に保存」してください（何も変えていません）'
+      : `切り替えられませんでした。\n${result.stderr.trim()}`,
+  };
 }
 
 async function setIdentity(repoPath, identity) {
@@ -154,6 +224,6 @@ async function init(dir) {
 }
 
 module.exports = {
-  run, status, save, clone, init, setIdentity,
+  run, status, save, clone, fetch, pull, switchBranch, init, setIdentity, needsLogin,
   parseGithubUrl, cloneUrlFor, safeFolderName, isDirectChild, explainFailure,
 };

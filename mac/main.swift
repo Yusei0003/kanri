@@ -38,7 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func buildWindow() {
         let config = WKWebViewConfiguration()
-        // 画面の「終了」ボタンからアプリを閉じられるようにする（public/app.js が postMessage する）
+        // 画面の「kanri を終了」ボタンからアプリを閉じられるようにする（public/app.js が postMessage する）
         config.userContentController.add(self, name: "kanri")
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
@@ -232,12 +232,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         showMessage("kanri のサーバーにつながりません", detail: "サーバーが止まった可能性があります。\n\(error.localizedDescription)")
     }
 
-    // 「台帳を出力」の CSV を、保存場所を聞いてから保存する
+    // 台帳の CSV を、保存場所を聞いてから保存する
     func saveDownload(from url: URL) {
         URLSession.shared.dataTask(with: url) { data, _, error in
             DispatchQueue.main.async {
                 guard let data = data, error == nil else {
-                    self.showAlert("台帳を出力できませんでした", detail: error?.localizedDescription ?? "")
+                    self.showAlert("一覧を保存できませんでした", detail: error?.localizedDescription ?? "")
                     return
                 }
                 let formatter = DateFormatter()
@@ -302,7 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     // MARK: - 終了
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        // 画面の「終了」ボタン：確認とサーバーの停止は画面側で済んでいる
+        // 画面の「kanri を終了」ボタン：確認とサーバーの停止は画面側で済んでいる
         if (message.body as? String) == "quit" {
             quitConfirmed = true
             NSApp.terminate(nil)

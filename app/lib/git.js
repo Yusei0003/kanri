@@ -1,10 +1,10 @@
 'use strict';
-// 手元の git コマンドからリポジトリ情報を読む。GitHub API もトークンも使わない。
+// 手元の git コマンドからリポジトリ情報を読む（通信はしない）。
 const { execFile } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const CACHE_TTL_MS = 30_000;
+const CACHE_TTL_MS = 12_000;
 const cache = new Map(); // repoPath -> { at, info }
 
 function git(cwd, args) {
@@ -56,9 +56,31 @@ async function readInfo(repoPath) {
     ? Number(await git(repoPath, ['rev-list', '--count', 'HEAD', '--not', '--remotes'])) || 0
     : 0;
 
+  // GitHub にあって、この Mac にまだ取り込んでいないコミット数（最後に fetch した時点）
+  const behind = remote && log
+    ? Number(await git(repoPath, ['rev-list', '--count', 'HEAD..@{upstream}'])) || 0
+    : 0;
+
   const [hash, date, subject] = (log || '').split('\x1f');
+
+  // GitHub の別のブランチ（Claude Code が作る claude/… など）に、いまより新しい作業があるか
+  let newerBranch = null;
+  if (remote && hash) {
+    const [refs, upstream] = await Promise.all([
+      git(repoPath, ['for-each-ref', '--no-merged', 'HEAD', '--sort=-committerdate', '--count=6',
+        '--format=%(refname)%1f%(committerdate:iso-strict)', 'refs/remotes/origin']),
+      git(repoPath, ['rev-parse', '--symbolic-full-name', '@{upstream}']),
+    ]);
+    const top = (refs || '').split('\n').filter(Boolean).map((line) => line.split('\x1f'))
+      .filter(([ref]) => ref !== 'refs/remotes/origin/HEAD')[0];
+    if (top && top[0] !== upstream && Date.parse(top[1]) > Date.parse(date)) {
+      newerBranch = { name: top[0].replace('refs/remotes/origin/', ''), date: top[1] };
+    }
+  }
   return {
+    newerBranch,
     unpushed,
+    behind,
     exists: true,
     isRepo: true,
     branch: branch || '',
@@ -81,4 +103,4 @@ async function info(repoPath, { force = false } = {}) {
   return fresh;
 }
 
-module.exports = { info, isRepo, toBrowserUrl, ownerOf, invalidate: (p) => cache.delete(p) };
+module.exports = { info, isRepo, toBrowserUrl, ownerOf, invalidate: (p) => cache.delete(p), invalidateAll: () => cache.clear() };

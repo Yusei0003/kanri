@@ -24,6 +24,7 @@ const COLUMNS = [
   ['タグ', (a) => (a.tags || []).join('、')],
   ['フォルダ', (a) => a.repoPath],
   ['GitHub', (a) => a.github || a.git?.githubUrl || ''],
+  ['GitHub の最終更新', (a) => day(a.githubPushedAt)],
   ['最終コミット', (a) => day(a.git?.lastCommit?.date)],
   ['要対応', (a) => (a.issues || []).filter((i) => i.level !== 'info').map((i) => i.message).join(' / ')],
   ['登録日', (a) => day(a.createdAt)],

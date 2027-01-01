@@ -154,7 +154,7 @@ if [ "$NATIVE" = "1" ]; then
   printf '  Dock のアイコンを右クリック →「オプション」→「Dock に追加」で、いつでも Dock から開けます。\n'
 else
   printf '  「kanri」をダブルクリックすると、ブラウザで開きます。\n'
-  printf '  終了するときは、画面右上の「終了」ボタンを押してください。\n'
+  printf '  終了するときは、⌘Q を押すか、「設定」の「kanri を終了」を押してください。\n'
 fi
 printf '\n  ※ kanri のフォルダ（%s）を移動したり、git pull で更新したりしたら、\n' "$APP_DIR"
 printf '     このスクリプトをもう一度実行してください。\n'

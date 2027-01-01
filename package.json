@@ -2,7 +2,7 @@
   "name": "kanri",
   "version": "0.1.0",
   "private": true,
-  "description": "Claude Code で作ったアプリを一覧・起動・進捗管理するローカルダッシュボード",
+  "description": "GitHub のリポジトリを一覧にして、ダウンロード・起動・保存するローカルアプリ",
   "main": "app/server.js",
   "scripts": {
     "start": "node app/server.js"

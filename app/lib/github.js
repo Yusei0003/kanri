@@ -5,7 +5,7 @@
 // `git credential fill` で借りる。新しくトークンを登録してもらう必要はない。
 // 認証情報が無い・別のアカウントのものだったときは、公開リポジトリだけを読む。
 // 通信先は api.github.com と raw.githubusercontent.com だけ。
-const { execFile } = require('node:child_process');
+const { tokenFor } = require('./credentials');
 
 // テストでは偽の GitHub に向けられるようにしておく
 const API = (process.env.KANRI_GITHUB_API || 'https://api.github.com').replace(/\/+$/, '');
@@ -14,34 +14,6 @@ const TIMEOUT_MS = 15_000;
 const MAX_PAGES = 10; // 1ページ100件。1000件を超えるアカウントは想定しない
 
 const keyOf = (owner, repo) => `${owner}/${repo}`.toLowerCase();
-
-// git に覚えさせてある github.com の認証情報（トークン）を取り出す。無ければ null。
-// 画面やターミナルに入力を求めることは絶対にしない（無ければ黙って諦める）。
-function tokenFor(login) {
-  return new Promise((resolve) => {
-    const child = execFile('git', ['-c', 'core.askPass=', '-c', 'credential.interactive=false', 'credential', 'fill'], {
-      timeout: 8000,
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: '0',
-        GCM_INTERACTIVE: 'never',
-        GIT_ASKPASS: '',
-        SSH_ASKPASS: '',
-      },
-    }, (err, stdout) => {
-      if (err) return resolve(null);
-      const fields = Object.fromEntries(String(stdout).split('\n').filter(Boolean).map((line) => {
-        const i = line.indexOf('=');
-        return [line.slice(0, i), line.slice(i + 1)];
-      }));
-      // 別のアカウントの認証情報が返ってきたときは使わない
-      if (fields.username && fields.username.toLowerCase() !== login.toLowerCase()) return resolve(null);
-      resolve(fields.password || null);
-    });
-    child.stdin.on('error', () => {}); // git がすぐ終了したときの EPIPE を無視する
-    child.stdin.end(`protocol=https\nhost=github.com\nusername=${login}\n\n`);
-  });
-}
 
 async function request(url, token, { raw = false } = {}) {
   const headers = { 'User-Agent': 'kanri', Accept: raw ? '*/*' : 'application/vnd.github+json' };
@@ -63,7 +35,7 @@ async function getJson(url, token) {
     err.status = res.status;
     throw err;
   }
-  return { data: await res.json(), link: res.headers.get('link') || '' };
+  return { data: await res.json(), link: res.headers.get('link') || '', scopes: res.headers.get('x-oauth-scopes') };
 }
 
 function explainStatus(res) {
@@ -115,24 +87,43 @@ function simplify(repo) {
   };
 }
 
+// アカウントの情報。メールは、GitHub が用意している公開用のもの（本当のアドレスを出さない）を組み立てる。
+async function getUser(login) {
+  const { data } = await getJson(`${API}/users/${encodeURIComponent(login)}`, null);
+  return toUser(data);
+}
+
+const toUser = (u) => ({ login: u.login, name: u.name || u.login, email: `${u.id}+${u.login}@users.noreply.github.com` });
+
+// トークンが使えるか確かめて、誰のものかを返す
+async function checkToken(token) {
+  const { data, scopes } = await getJson(`${API}/user`, token);
+  // 昔からある形式のトークンは、付いている権限を答えてくる。repo が無いと非公開のものが読めない。
+  if (scopes != null && !scopes.split(/[,\s]+/).includes('repo')) {
+    throw new Error('このトークンには「repo」の権限がありません。作り直すときに「repo」にチェックを入れてください');
+  }
+  return toUser(data);
+}
+
 // アカウントのリポジトリ一覧。
-// 戻り値: { repos, withPrivate }（withPrivate: 非公開も含めて読めたか）
+// 戻り値: { repos, withPrivate, expired }（withPrivate: 非公開も含めて読めたか、expired: 覚えていたログインが無効だったか）
 async function listRepos(login) {
   const token = await tokenFor(login);
+  let expired = false;
   if (token) {
     try {
       const { data: me } = await getJson(`${API}/user`, token);
       if (me?.login?.toLowerCase() === login.toLowerCase()) {
         const repos = await getAllPages(`${API}/user/repos?affiliation=owner&per_page=100&sort=pushed`, token);
-        return { repos: repos.map(simplify), withPrivate: true, token };
+        return { repos: repos.map(simplify), withPrivate: true, expired: false, token };
       }
     } catch (err) {
       if (err.status !== 401) throw err;
-      // トークンが無効なら公開リポジトリだけ読む
+      expired = true; // 公開リポジトリだけ読む
     }
   }
   const repos = await getAllPages(`${API}/users/${encodeURIComponent(login)}/repos?type=owner&per_page=100&sort=pushed`, null);
-  return { repos: repos.map(simplify), withPrivate: false, token: null };
+  return { repos: repos.map(simplify), withPrivate: false, expired, token: null };
 }
 
 // リポジトリの kanri.json（あれば）。無い・読めない・書式が壊れているときは null。
@@ -148,4 +139,4 @@ async function readManifest(repo, token) {
   }
 }
 
-module.exports = { keyOf, tokenFor, listRepos, readManifest, pagesUrl };
+module.exports = { keyOf, getUser, checkToken, listRepos, readManifest, pagesUrl };

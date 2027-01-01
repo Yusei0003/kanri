@@ -21,7 +21,8 @@ const DEFAULT_DATA = {
   // accounts: GitHub アカウントごとの「コミットする人」。複数アカウントの使い分け用。
   // ignoredRepos: 台帳から削除したアプリの GitHub リポジトリ（owner/repo）。GitHub との同期で復活させないため。
   // githubAutoSync: 登録した GitHub アカウントのリポジトリを、自動で台帳に載せるか。
-  settings: { scanRoots: [], ignoredPaths: [], ignoredRepos: [], accounts: [], openBrowserOnStart: true, githubAutoSync: true },
+  // downloadDir: ダウンロードしたフォルダの置き場所。空なら server.js が決める。
+  settings: { downloadDir: '', scanRoots: [], ignoredPaths: [], ignoredRepos: [], accounts: [], openBrowserOnStart: true, githubAutoSync: true },
 };
 
 let cache = null;
@@ -109,6 +110,7 @@ function normalizeApp(input, base = {}, { touch = true } = {}) {
     // GitHub から読んだ情報（同期のたびに更新する）
     visibility: ['public', 'private'].includes(input.visibility) ? input.visibility : base.visibility || '',
     githubPushedAt: input.githubPushedAt ?? base.githubPushedAt ?? null,
+    pagesUrl: str(input.pagesUrl, base.pagesUrl).trim(), // GitHub で公開しているページ
     status,
     tags: normalizeTags(input.tags ?? base.tags),
     // 台帳情報：上司への報告や情報セキュリティの棚卸しで聞かれる項目
@@ -186,16 +188,17 @@ module.exports = {
     return data.apps[idx];
   },
 
-  removeApp(id, { source = 'ui' } = {}) {
+  // ignore: false にすると、次に見つかったときにまた載せる（GitHub から消えたものを片づけるとき用）
+  removeApp(id, { source = 'ui', ignore = true } = {}) {
     const data = load();
     const app = data.apps.find((a) => a.id === id);
     if (!app) return false;
     data.apps = data.apps.filter((a) => a.id !== id);
-    if (app.repoPath && !(data.settings.ignoredPaths || []).some((p) => samePath(p, app.repoPath))) {
+    if (ignore && app.repoPath && !(data.settings.ignoredPaths || []).some((p) => samePath(p, app.repoPath))) {
       data.settings.ignoredPaths = [...(data.settings.ignoredPaths || []), app.repoPath];
     }
     const key = githubKey(app.github);
-    if (key && !(data.settings.ignoredRepos || []).includes(key)) {
+    if (ignore && key && !(data.settings.ignoredRepos || []).includes(key)) {
       data.settings.ignoredRepos = [...(data.settings.ignoredRepos || []), key];
     }
     save();
@@ -228,10 +231,16 @@ module.exports = {
     if (patch.scanRoots) {
       data.settings.scanRoots = [...new Set(patch.scanRoots.map((p) => String(p).trim()).filter(Boolean))];
     }
+    if ('downloadDir' in patch) {
+      data.settings.downloadDir = String(patch.downloadDir || '').trim();
+      // 置き場所も見張っておく（Finder で入れたフォルダも一覧に出るように）
+      if (data.settings.downloadDir) data.settings.scanRoots = [...new Set([...data.settings.scanRoots, data.settings.downloadDir])];
+    }
     if (patch.accounts) {
       const seen = new Set();
+      const before = data.settings.accounts || [];
       data.settings.accounts = patch.accounts
-        .map((a) => ({ login: String(a.login || '').trim().replace(/^@/, ''), name: String(a.name || '').trim(), email: String(a.email || '').trim() }))
+        .map((a) => ({ login: String(a.login || '').trim().replace(/^@/, ''), name: String(a.name || '').trim(), email: String(a.email || '').trim(), savedToken: Boolean(a.savedToken ?? before.find((b) => b.login.toLowerCase() === String(a.login || '').trim().toLowerCase())?.savedToken) }))
         .filter((a) => /^[A-Za-z0-9-]+$/.test(a.login) && !seen.has(a.login.toLowerCase()) && seen.add(a.login.toLowerCase()));
     }
     save();
