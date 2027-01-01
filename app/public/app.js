@@ -691,7 +691,7 @@ function renderGithubStatus() {
     else {
       text = `${r.withPrivate ? '非公開も含めて' : '公開リポジトリ'} ${r.count}件${r.added ? `（新しく ${r.added}件を登録）` : ''}・確認 ${relativeTime(r.at)}`;
       if (!r.withPrivate) {
-        hint = 'この Mac に、このアカウントのログイン情報が覚えられていません。非公開のリポジトリを1つ「GitHub から取り込む」でログインして取り込むと、次から非公開のものも並びます。';
+        hint = `非公開のものは載っていません（この Mac が @${account.login} のログイン情報を覚えていないため）。載せるには、ターミナルで一度だけ git clone https://${account.login}@github.com/${account.login}/非公開のリポジトリ名.git を実行し、Password に Personal access token を貼り付けてください。`;
       }
     }
     return el('li', {}, [
