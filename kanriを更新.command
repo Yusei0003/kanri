@@ -11,6 +11,11 @@ finish() {
 
 if [ -d .git ]; then
   printf '== 最新版を取り込みます ==\n'
+  # ふだん使う版は main。作業用のブランチから入れていた場合は、main が追いついていれば main に切り替える。
+  git fetch -q origin
+  if [ "$(git rev-parse --abbrev-ref HEAD)" != main ] && git merge-base --is-ancestor HEAD origin/main 2>/dev/null; then
+    git switch -q main && git branch -q --set-upstream-to=origin/main main
+  fi
   if ! git pull --ff-only; then
     printf '\n最新版を取り込めませんでした。上のメッセージを Claude に見せてください。\n'
     finish 1

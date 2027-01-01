@@ -110,6 +110,10 @@ function normalizeApp(input, base = {}, { touch = true } = {}) {
     // GitHub から読んだ情報（同期のたびに更新する）
     visibility: ['public', 'private'].includes(input.visibility) ? input.visibility : base.visibility || '',
     githubPushedAt: input.githubPushedAt ?? base.githubPushedAt ?? null,
+    // GitHub の説明欄と README などから読み取った名前・説明（lib/about.js）。readFor: いつの内容を読んだか
+    about: normalizeAbout(input.about ?? base.about),
+    // 画面で自分で決めた項目。自動の名前や kanri.json より優先する
+    fixed: [...new Set((Array.isArray(input.fixed) ? input.fixed : base.fixed || []).filter((f) => FIXABLE.includes(f)))],
     pagesUrl: str(input.pagesUrl, base.pagesUrl).trim(), // GitHub で公開しているページ
     status,
     tags: normalizeTags(input.tags ?? base.tags),
@@ -127,6 +131,13 @@ function normalizeApp(input, base = {}, { touch = true } = {}) {
     updatedAt: touch ? now : base.updatedAt || now,
     lastStartedAt: input.lastStartedAt ?? base.lastStartedAt ?? null,
   };
+}
+
+const FIXABLE = ['name', 'description', 'category'];
+
+function normalizeAbout(about) {
+  const a = about && typeof about === 'object' ? about : {};
+  return { github: str(a.github), title: str(a.title), summary: str(a.summary), readFor: str(a.readFor) };
 }
 
 function normalizeTags(tags) {

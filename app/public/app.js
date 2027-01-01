@@ -36,7 +36,9 @@ function savePref(key, value) {
 const state = {
   loaded: false,
   apps: [], accounts: [], settings: { scanRoots: [], downloadDir: '' }, github: { accounts: {} }, version: {}, platform: '',
-  search: '', filter: 'all', account: '', sort: prefs.sort || 'updated', showArchived: false,
+  search: '', filter: 'all', account: '', sort: prefs.sort || 'updated', group: prefs.group ?? true, collapsed: new Set(prefs.collapsed || []), showArchived: false,
+  inline: null, // 一覧の上で書き直している行 { id, node }
+  classify: null, // まとめて分類の途中 { names, choice }
   detailId: null, detailTab: 'notes', editing: null, savingId: null, loginFor: '', hiddenBanners: new Set(),
 };
 
@@ -161,6 +163,7 @@ function stateOf(app) {
 
 // ---------- 一覧 ----------
 function renderRow(app) {
+  if (state.inline?.id === app.id) return state.inline.node;
   const git = app.git || {};
   const job = app.job;
   const busy = Boolean(job?.running);
@@ -213,8 +216,14 @@ function renderRow(app) {
         el('button', { className: 'app-name', textContent: app.name, title: '詳細とメモを見る', onclick: () => openDetail(app.id) }),
         shownRepo && shownRepo !== app.name && el('span', { className: 'app-repo mono', textContent: shownRepo }),
         app.visibility === 'private' && el('span', { className: 'app-private', textContent: '非公開' }),
+        !isGrouped() && app.category && el('span', { className: 'app-category', textContent: app.category }),
+        el('button', { className: 'link app-rewrite', textContent: '書き直す', 'aria-label': `${app.name} の名前・説明・分類を書き直す`, onclick: () => openInline(app) }),
       ]),
-      app.description && el('p', { className: 'app-desc', textContent: app.description, title: app.description }),
+      app.description
+        ? el('p', { className: 'app-desc', textContent: app.description, title: app.description })
+        : !(app.aboutPending && state.github.running) && el('p', { className: 'app-desc is-missing' }, [
+          '説明がありません ', el('button', { className: 'link', textContent: '書く', 'aria-label': `${app.name} の説明を書く`, onclick: () => openInline(app, 'description') }),
+        ]),
     ]),
     el('div', { className: 'app-updated', title: updated ? dateTimeText(updated) : '' }, updated
       ? [relativeTime(updated), el('small', { textContent: dateText(updated) })]
@@ -238,7 +247,8 @@ function rowMenu(app) {
     app.git?.isRepo && hasChanges(app) && item(app.git.remote ? 'GitHub に保存…' : '変更を記録…', () => openSave(app)),
     '-',
     item('詳細とメモ', async () => openDetail(app.id)),
-    item('名前・開き方を変える…', async () => openEdit(app)),
+    item('名前・説明・分類を書き直す', async () => openInline(app)),
+    item('くわしい設定…', async () => openEdit(app)),
     item(app.pinned ? '固定をやめる' : '上に固定する', () => patchApp(app.id, { pinned: !app.pinned })),
     app.status === 'archived'
       ? item('一覧に戻す', () => patchApp(app.id, { status: 'developing' }))
@@ -247,6 +257,127 @@ function rowMenu(app) {
         toast(`「${app.name}」をしまいました。一覧のいちばん下から戻せます`);
       }),
   ].filter(Boolean);
+}
+
+// ---------- 一覧の上で書き直す ----------
+const categories = () => [...new Set(state.apps.map((a) => a.category).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ja'));
+
+async function openInline(app, focus = 'name') {
+  if (state.inline && !(await state.inline.save())) return; // 別の行に書きかけがあれば、先に保存する
+  const field = (name, label, control) => el('label', { className: `inline-${name}` }, [el('span', { textContent: label }), control]);
+  const name = el('input', { className: 'input', name: 'name', value: app.name, autocomplete: 'off' });
+  const description = el('textarea', { className: 'input', name: 'description', value: app.description, rows: 2, placeholder: '何をするものか、ひとことで' });
+  const category = el('input', { className: 'input', name: 'category', value: app.category, autocomplete: 'off', placeholder: '例: 給与' });
+  const known = categories();
+  const error = el('p', { className: 'form-error', hidden: true });
+  const github = app.github || app.git?.githubUrl;
+  const form = el('form', { className: 'inline-form' }, [
+    field('name', '名前', name),
+    field('category', '分類', category),
+    known.length > 0 && el('div', { className: 'chips inline-chips' }, known.map((c) => el('button', {
+      type: 'button', className: 'chip', textContent: c, onclick: () => { category.value = c; },
+    }))),
+    field('description', '説明', description),
+    error,
+    el('div', { className: 'inline-actions' }, [
+      el('span', { className: 'hint' }, [
+        `${repoKey(app).split('/')[1] || ''}　`,
+        github && el('a', { className: 'link', href: github, target: '_blank', rel: 'noreferrer', textContent: 'GitHub で中身を見る' }),
+      ]),
+      el('span', { className: 'hint', textContent: '名前や説明を空にすると、自動のものに戻ります' }),
+      el('span', { className: 'spacer' }),
+      el('button', { type: 'button', className: 'btn', textContent: 'やめる', onclick: closeInline }),
+      el('button', { className: 'btn btn-primary', textContent: '保存' }),
+    ]),
+  ]);
+  const save = async () => {
+    // 変えた項目だけ送る（自動で出ているものを、そのまま「自分で決めた」ことにしないため）
+    const body = Object.fromEntries([name, description, category]
+      .filter((input) => input.value.trim() !== String(app[input.name] || '').trim()).map((input) => [input.name, input.value.trim()]));
+    try {
+      if (Object.keys(body).length) await api(`/apps/${app.id}`, { method: 'PATCH', body });
+      await refresh(); // 先に読み直す（閉じてからだと、一瞬だけ古い名前が見える）
+      closeInline();
+      return true;
+    } catch (err) {
+      error.textContent = err.message;
+      error.hidden = false;
+      return false;
+    }
+  };
+  form.addEventListener('submit', (e) => { e.preventDefault(); save(); });
+  form.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return; // 日本語の変換中の Enter・Esc では何もしない（Safari は 229 で知らせる）
+    if (e.key === 'Escape') { e.stopPropagation(); closeInline(); }
+    // 説明の欄でも Enter で保存する
+    if (e.key === 'Enter' && e.target === description && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+  });
+  state.inline = { id: app.id, save, node: el('article', { className: 'app-row is-editing', dataset: { id: app.id, repo: repoKey(app) } }, [form]) };
+  renderList();
+  const target = focus === 'description' ? description : name;
+  target.focus();
+  target.select();
+}
+
+function closeInline() {
+  const id = state.inline?.id;
+  state.inline = null;
+  renderList();
+  $(`.app-row[data-id="${id}"] .app-rewrite`)?.focus({ preventScroll: true });
+}
+
+// ---------- 分類ごとにまとめる ----------
+const UNSORTED = 'まだ分類していないもの';
+const isGrouped = () => state.group && state.apps.some((a) => isListed(a) && a.status !== 'archived' && a.category);
+
+function renderGroups(apps) {
+  const groups = new Map();
+  const add = (key, app) => groups.set(key, [...(groups.get(key) || []), app]);
+  for (const app of apps) add(app.pinned ? '★ 固定' : app.category || UNSORTED, app);
+  // 見出しの順番は動かさない（固定 → 五十音 → 未分類）。場所を覚えられるようにするため。
+  const rank = (key) => (key === '★ 固定' ? 0 : key === UNSORTED ? 2 : 1);
+  return [...groups].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b, 'ja')).flatMap(([key, members]) => {
+    // 探しているときは、畳んだ中も見せる
+    const open = !state.collapsed.has(key) || Boolean(state.search.trim());
+    return [el('button', {
+      className: 'group-head', 'aria-expanded': String(open), dataset: { group: key },
+      onclick: () => {
+        if (!state.collapsed.delete(key)) state.collapsed.add(key);
+        savePref('collapsed', [...state.collapsed]);
+        renderList();
+      },
+    }, [el('span', { className: 'group-mark', textContent: open ? '▾' : '▸' }), el('b', { textContent: key }), el('span', { className: 'hint', textContent: `${members.length}件` })]),
+    ...(open ? members.map(renderRow) : [])];
+  });
+}
+
+// ---------- まとめて分類する ----------
+function openClassify() {
+  const apps = state.apps.filter((a) => isListed(a) && a.status !== 'archived');
+  state.classify = { apps: [...apps].sort((a, b) => Boolean(a.category) - Boolean(b.category) || byName(a, b)), names: categories(), choice: new Map(apps.map((a) => [a.id, a.category || ''])) };
+  $('#classify-name').value = '';
+  $('#classify-error').hidden = true;
+  renderClassify();
+  $('#classify-dialog').showModal();
+  if (state.classify.names.length) $('#classify-list').querySelector('button')?.focus();
+}
+
+function renderClassify() {
+  const { apps, names, choice } = state.classify;
+  const scroll = $('#classify-list').scrollTop;
+  $('#classify-list').replaceChildren(...apps.map((app) => el('li', { dataset: { id: app.id } }, [
+    el('div', {}, [el('b', { textContent: app.name }), app.description && el('p', { className: 'hint', textContent: app.description })]),
+    el('div', { className: 'chips' }, names.length
+      ? names.map((name) => el('button', {
+        type: 'button', className: 'chip', textContent: name, 'aria-pressed': String(choice.get(app.id) === name),
+        // もう一度押すと外れる
+        onclick: () => { choice.set(app.id, choice.get(app.id) === name ? '' : name); renderClassify(); },
+      }))
+      : [el('span', { className: 'hint', textContent: '上で分類を作ると、ここで選べます' })]),
+  ])));
+  $('#classify-list').scrollTop = scroll;
+  const rest = [...choice.values()].filter((c) => !c).length;
+  $('#classify-rest').textContent = rest ? `まだ分類していないもの ${rest}件` : 'すべて分類しました';
 }
 
 function renderList() {
@@ -260,9 +391,22 @@ function renderList() {
     onclick: () => { state.filter = key; render(); },
   })));
 
+  const hasCategories = active.some((a) => a.category);
+  $('#group-toggle').hidden = !hasCategories;
+  $('#group').checked = state.group;
+
+  // 書いている最中の行を作り直すと、日本語の変換が途切れてしまう。ほかの行だけを入れ替える。
+  if (state.inline?.node.contains(document.activeElement)) {
+    for (const node of $('#list').querySelectorAll('.app-row')) {
+      const app = state.apps.find((a) => a.id === node.dataset.id);
+      if (node !== state.inline.node && app) node.replaceWith(renderRow(app));
+    }
+    return;
+  }
+
   const rows = visible.length
     ? [el('div', { className: 'list-head', 'aria-hidden': 'true' }, ['名前', '最終更新', 'この Mac', ''].map((t) => el('span', { textContent: t }))),
-      ...visible.map(renderRow)]
+      ...(isGrouped() ? renderGroups(visible) : visible.map(renderRow))]
     : [el('p', {
       className: 'list-empty',
       textContent: active.length ? '条件に合うものがありません。'
@@ -586,12 +730,12 @@ async function openClaude(app) {
   }
 }
 
-// ---------- 名前・開き方 ----------
-const FORM_FIELDS = ['name', 'description', 'category', 'repoPath', 'startCommand', 'port', 'status', 'url', 'github', 'tags', 'business', 'users', 'personalInfo', 'dataLocation'];
+// ---------- くわしい設定 ----------
+const FORM_FIELDS = ['repoPath', 'startCommand', 'port', 'status', 'url', 'github', 'tags', 'business', 'users', 'personalInfo', 'dataLocation'];
 
 function openEdit(app, { launch = false } = {}) {
   const form = $('#edit-form');
-  $('#category-options').replaceChildren(...[...new Set(state.apps.map((a) => a.category).filter(Boolean))].map((c) => el('option', { value: c })));
+  $('#edit-title').textContent = `「${app.name}」のくわしい設定`;
   const original = {};
   for (const field of FORM_FIELDS) {
     const value = app[field];
@@ -692,6 +836,33 @@ async function renderHistory(app) {
 $('#f-status').replaceChildren(...Object.entries(STATUS_LABELS).map(([value, label]) => el('option', { value, textContent: label })));
 $('#sort').value = state.sort;
 $('#search').addEventListener('input', (e) => { state.search = e.target.value; render(); });
+$('#group').addEventListener('change', (e) => { state.group = e.target.checked; savePref('group', state.group); render(); });
+$('#btn-classify').addEventListener('click', openClassify);
+$('#classify-new').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const name = $('#classify-name').value.trim();
+  if (!name) return;
+  if (!state.classify.names.includes(name)) state.classify.names.push(name);
+  $('#classify-name').value = '';
+  renderClassify();
+});
+$('#btn-run-classify').addEventListener('click', async (e) => {
+  const button = e.currentTarget;
+  button.disabled = true;
+  const { apps, choice } = state.classify;
+  const changed = apps.filter((a) => choice.get(a.id) !== (a.category || ''));
+  try {
+    for (const app of changed) await api(`/apps/${app.id}`, { method: 'PATCH', body: { category: choice.get(app.id) } });
+    $('#classify-dialog').close();
+    if (changed.length) { state.group = true; savePref('group', true); toast(`${changed.length}件を分類しました`); }
+    await refresh();
+  } catch (err) {
+    $('#classify-error').textContent = err.message;
+    $('#classify-error').hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+});
 $('#sort').addEventListener('change', (e) => { state.sort = e.target.value; savePref('sort', state.sort); render(); });
 $('#account-filter').addEventListener('change', (e) => { state.account = e.target.value; render(); });
 $('#btn-sync').addEventListener('click', guard(syncNow));

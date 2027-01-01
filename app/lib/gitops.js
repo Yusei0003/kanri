@@ -196,6 +196,31 @@ async function pull(repoPath, { login } = {}) {
   return { ok: false, error: `最新にできませんでした。\n${text.trim()}` };
 }
 
+// kanri 自身の更新をどこから受け取るか。main がいまの版を含んでいれば main、まだなら今のブランチの続き。
+async function updateSource(repoPath) {
+  const contained = await run(['merge-base', '--is-ancestor', 'HEAD', 'refs/remotes/origin/main'], { cwd: repoPath });
+  return contained.ok ? 'origin/main' : '@{upstream}';
+}
+
+// kanri 自身を最新にする。作業用のブランチにいるときは、main に追いつかれていれば main に移る。
+async function updateFromMain(repoPath) {
+  const fetched = await fetch(repoPath);
+  if (!fetched.ok) return { ok: false, error: explainFailure(fetched.stderr) || 'GitHub から読めませんでした' };
+  if (await updateSource(repoPath) === 'origin/main') {
+    const branch = (await run(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoPath })).stdout.trim();
+    if (branch !== 'main') {
+      const hasMain = await run(['show-ref', '--verify', '--quiet', 'refs/heads/main'], { cwd: repoPath });
+      // 手元に main が無ければ、いまの版と同じところに作ってから進める（途中で古い版に戻らないように）
+      const moved = hasMain.ok
+        ? await run(['fetch', '--quiet', '.', 'refs/remotes/origin/main:refs/heads/main'], { cwd: repoPath })
+          .then((r) => (r.ok ? run(['switch', '--quiet', 'main'], { cwd: repoPath }) : r))
+        : await run(['switch', '--quiet', '-c', 'main', '--no-track'], { cwd: repoPath });
+      if (moved.ok) await run(['branch', '--quiet', '--set-upstream-to=origin/main', 'main'], { cwd: repoPath });
+    }
+  }
+  return pull(repoPath);
+}
+
 // GitHub にある別のブランチに切り替える（手元に変更が残っているときは何もしない）
 async function switchBranch(repoPath, branch) {
   const exists = await run(['show-ref', '--verify', '--quiet', `refs/remotes/origin/${branch}`], { cwd: repoPath });
@@ -224,6 +249,6 @@ async function init(dir) {
 }
 
 module.exports = {
-  run, status, save, clone, fetch, pull, switchBranch, init, setIdentity, needsLogin,
+  run, status, save, clone, fetch, pull, switchBranch, updateSource, updateFromMain, init, setIdentity, needsLogin,
   parseGithubUrl, cloneUrlFor, safeFolderName, isDirectChild, explainFailure,
 };

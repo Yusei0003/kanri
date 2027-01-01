@@ -9,7 +9,7 @@ const MAX_BYTES = 2 * 1024 * 1024; // これを超えたら古い半分を捨て
 let file = path.join(process.env.KANRI_DATA_DIR || path.join(__dirname, '..', '..', 'data'), 'history.jsonl');
 
 // 毎回の自動保存で履歴が埋まらないよう、メモ・TODO・日時などは記録しない
-const IGNORED = new Set(['notes', 'todos', 'pinned', 'updatedAt', 'createdAt', 'lastStartedAt', 'githubPushedAt', 'id']);
+const IGNORED = new Set(['notes', 'todos', 'pinned', 'updatedAt', 'createdAt', 'lastStartedAt', 'githubPushedAt', 'id', 'about', 'fixed']);
 
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 

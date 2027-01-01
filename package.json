@@ -5,7 +5,9 @@
   "description": "GitHub のリポジトリを一覧にして、ダウンロード・起動・保存するローカルアプリ",
   "main": "app/server.js",
   "scripts": {
-    "start": "node app/server.js"
+    "start": "node app/server.js",
+    "test": "node --test test/unit/*.test.js",
+    "test:e2e": "bash test/e2e/run.sh"
   },
   "engines": {
     "node": ">=18"

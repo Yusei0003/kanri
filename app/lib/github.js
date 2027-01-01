@@ -6,6 +6,7 @@
 // 認証情報が無い・別のアカウントのものだったときは、公開リポジトリだけを読む。
 // 通信先は api.github.com と raw.githubusercontent.com だけ。
 const { tokenFor } = require('./credentials');
+const about = require('./about');
 
 // テストでは偽の GitHub に向けられるようにしておく
 const API = (process.env.KANRI_GITHUB_API || 'https://api.github.com').replace(/\/+$/, '');
@@ -139,4 +140,43 @@ async function readManifest(repo, token) {
   }
 }
 
-module.exports = { keyOf, getUser, checkToken, listRepos, readManifest, pagesUrl };
+// 名前と説明の手がかり（README と、画面の <title>）。通信に失敗したら throw、ファイルが無いだけなら空。
+async function readAbout(repo, token) {
+  const at = (name) => [repo.owner, repo.name, repo.defaultBranch, name].map(encodeURIComponent).join('/');
+  const head = async (name) => {
+    if (!name) return '';
+    const res = await request(`${RAW}/${at(name)}`, repo.private ? token : null, { raw: true });
+    if (res.status === 404) return '';
+    if (!res.ok) throw new Error(explainStatus(res));
+    return about.decode(await readStart(res, about.MAX_BYTES));
+  };
+  let files = { readme: 'README.md', html: 'index.html' };
+  if (token) {
+    // ログインしていれば、ファイルの一覧から正しい名前が分かる（していないと回数の上限が小さいので、よくある名前で試す）
+    const url = `${API}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/?ref=${encodeURIComponent(repo.defaultBranch)}`;
+    try {
+      const { data } = await getJson(url, token);
+      files = about.choose((Array.isArray(data) ? data : []).filter((f) => f.type === 'file').map((f) => f.name));
+    } catch (err) {
+      if (err.status !== 404) throw err; // 404 は空のリポジトリ
+      files = { readme: '', html: '' };
+    }
+  }
+  const readme = about.parseReadme(await head(files.readme));
+  const html = about.parseHtml(await head(files.html));
+  return { title: about.pickTitle([readme.title, html.title], [repo.name]), summary: about.pickSummary([readme.summary, html.summary]) };
+}
+
+// 大きいファイルでも先頭だけ受け取って切る
+async function readStart(res, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of res.body) {
+    chunks.push(chunk);
+    size += chunk.length;
+    if (size >= limit) break; // 抜けると残りの受信は取りやめになる
+  }
+  return Buffer.concat(chunks).subarray(0, limit);
+}
+
+module.exports = { keyOf, getUser, checkToken, listRepos, readManifest, readAbout, pagesUrl };

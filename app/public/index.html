@@ -36,6 +36,8 @@
     <input type="search" id="search" class="input" placeholder="名前や説明で探す" aria-label="名前や説明で探す">
     <div class="segments" id="filters" role="group" aria-label="絞り込み"></div>
     <span class="spacer"></span>
+    <label class="check" id="group-toggle" hidden><input type="checkbox" id="group"> 分類ごと</label>
+    <button class="btn" id="btn-classify">まとめて分類</button>
     <select id="account-filter" class="input input-auto" aria-label="アカウント" hidden></select>
     <select id="sort" class="input input-auto" aria-label="並び順">
       <option value="updated">最終更新が新しい順</option>
@@ -188,14 +190,28 @@
   </form>
 </dialog>
 
-<!-- 名前・開き方を変える -->
+<!-- まとめて分類する -->
+<dialog id="classify-dialog" class="dialog dialog-wide">
+  <h2>まとめて分類</h2>
+  <p class="hint">分類を作って、それぞれに当てはまるものを押します。一覧がこの分類ごとにまとまります。</p>
+  <form class="row-inline classify-new" id="classify-new">
+    <input class="input" id="classify-name" placeholder="分類を作る（例: 給与）" aria-label="作る分類の名前" autocomplete="off">
+    <button class="btn" type="submit">作る</button>
+  </form>
+  <ul class="classify-list" id="classify-list"></ul>
+  <p class="form-error" id="classify-error" hidden></p>
+  <div class="dialog-actions">
+    <span class="hint" id="classify-rest"></span>
+    <span class="spacer"></span>
+    <button type="button" class="btn" data-close>やめる</button>
+    <button type="button" class="btn btn-primary" id="btn-run-classify">決定</button>
+  </div>
+</dialog>
+
+<!-- くわしい設定 -->
 <dialog id="edit-dialog" class="dialog">
   <form id="edit-form">
-    <h2>名前・開き方を変える</h2>
-    <div class="field"><label for="f-name">名前</label>
-      <input class="input" id="f-name" name="name" required></div>
-    <div class="field"><label for="f-description">説明</label>
-      <textarea class="input" id="f-description" name="description" rows="2"></textarea></div>
+    <h2 id="edit-title"></h2>
     <details class="more" id="edit-launch">
       <summary>開き方</summary>
       <p class="hint">ふだんは自動で決まります。うまく開けないときだけ直してください。</p>
@@ -214,8 +230,6 @@
       <summary>台帳の項目</summary>
       <p class="hint">「設定」から保存する Excel 用の一覧に載ります。</p>
       <div class="two-col">
-        <div class="field"><label for="f-category">分類</label>
-          <input class="input" id="f-category" name="category" list="category-options"><datalist id="category-options"></datalist></div>
         <div class="field"><label for="f-status">状態</label>
           <select class="input" id="f-status" name="status"></select></div>
         <div class="field"><label for="f-business">対象業務</label>

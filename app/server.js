@@ -20,7 +20,8 @@ const github = require('./lib/github');
 const credentials = require('./lib/credentials');
 const jobs = require('./lib/jobs');
 const launcher = require('./lib/launcher');
-const { scan, guessStartCommand, guessUrl, guessName, guessDescription } = require('./lib/scan');
+const about = require('./lib/about');
+const { scan, guessStartCommand, guessUrl, guessName } = require('./lib/scan');
 
 const PORT = Number(process.env.PORT) || 7788;
 const HOST = '127.0.0.1'; // 外部からは接続できない
@@ -224,12 +225,27 @@ function isSelf(app) {
   try { return fs.realpathSync(app.repoPath) === selfReal; } catch { return false; }
 }
 
+// 画面に出す名前と説明。自分で決めたものを優先し、無ければ GitHub の説明欄や README などから補う。
+function displayOf(app) {
+  const local = folderExists(app) ? about.local(app.repoPath) : { titles: [], summaries: [], packageName: '' };
+  const repo = gitops.parseGithubUrl(app.github)?.repo;
+  const plainNames = [repo, app.repoPath && path.basename(app.repoPath), local.packageName].filter(Boolean);
+  const nameIsPlain = !app.fixed.includes('name') && plainNames.some((n) => about.squash(n) === about.squash(app.name));
+  const written = app.description && (app.fixed.includes('description') || app.description !== app.about.github) ? about.plain(app.description) : '';
+  return {
+    name: (nameIsPlain && about.pickTitle([...local.titles, app.about.title], plainNames)) || app.name,
+    description: written || about.pickSummary([about.plain(app.about.github), ...local.summaries, app.about.summary]),
+  };
+}
+
 async function decorate(app) {
   const gitInfo = await git.info(app.repoPath);
   const runtime = runner.state(app.id);
   const manifestState = manifestStates.get(app.id) || {};
   return {
     ...app,
+    ...displayOf(app),
+    aboutPending: !app.about.readFor && !folderExists(app), // まだ読み取っていない
     runtime,
     git: gitInfo,
     effectiveUrl: appUrl(app),
@@ -312,10 +328,14 @@ function attachFolder(app, dest) {
   // ダウンロードしたら、公開ページではなく手元のものを開く
   if (local) patch.url = local;
   else if (isWebUrl || app.url.startsWith('file://')) patch.url = '';
-  if (!app.description) patch.description = guessDescription(dest);
-  const updated = store.updateApp(app.id, patch, { source: 'clone' });
+  const updated = syncManifest(store.updateApp(app.id, patch, { source: 'clone' }));
   git.invalidate(dest);
-  return syncManifest(updated);
+  // ダウンロードする前に画面で決めた名前・説明・分類は、フォルダの kanri.json より優先する
+  const mine = Object.fromEntries(app.fixed.filter((f) => app[f] !== updated[f]).map((f) => [f, app[f]]));
+  if (!Object.keys(mine).length) return updated;
+  const merged = store.updateApp(app.id, mine, { source: 'ui' });
+  persistManifest(merged);
+  return merged;
 }
 
 async function downloadApp(app, job) {
@@ -328,8 +348,8 @@ async function downloadApp(app, job) {
   });
   attachFolder(app, dest);
   return reused
-    ? `「${app.name}」はすでにダウンロード済みでした（${shortPath(dest)}）`
-    : `「${app.name}」をダウンロードしました（${shortPath(dest)}）`;
+    ? `「${displayOf(store.getApp(app.id)).name}」はすでにダウンロード済みでした（${shortPath(dest)}）`
+    : `「${displayOf(store.getApp(app.id)).name}」をダウンロードしました（${shortPath(dest)}）`;
 }
 
 // 画面に出すときは ~/Documents/… のように短くする
@@ -502,7 +522,7 @@ async function handleApi(req, res, url) {
   if (resource === 'self-update' && method === 'POST') {
     if (!fs.existsSync(path.join(KANRI_ROOT, '.git'))) return json(res, 400, { error: 'この kanri は ZIP でダウンロードしたもののため、自動では更新できません' });
     const before = await codeVersion();
-    const result = await gitops.pull(KANRI_ROOT);
+    const result = await gitops.updateFromMain(KANRI_ROOT);
     selfUpdate = { available: result.ok ? 0 : selfUpdate.available, checkedAt: new Date().toISOString() };
     if (!result.ok) return json(res, 400, { error: `kanri を更新できませんでした。\n${result.error}` });
     const after = await codeVersion();
@@ -545,12 +565,16 @@ async function handleApi(req, res, url) {
     if (method === 'GET') return json(res, 200, { app: await decorate(app) });
     if (method === 'PATCH' || method === 'PUT') {
       const body = await readBody(req);
+      // 名前・説明を空にしたら、自動のものに戻す
+      const decided = ['name', 'description', 'category'].filter((f) => f in body);
+      if (decided.length) body.fixed = [...app.fixed.filter((f) => !(f in body)), ...decided.filter((f) => String(body[f] || '').trim())];
+      if ('name' in body && !String(body.name || '').trim()) body.name = gitops.parseGithubUrl(app.github)?.repo || path.basename(app.repoPath) || app.name;
       const updated = store.updateApp(id, normalizeUrlInput(body, body.repoPath ?? app.repoPath), { source: 'ui' });
       git.invalidate(updated.repoPath);
       // フォルダを付け替えた場合は新しいフォルダ側の状態から判定し直す
       if (updated.repoPath !== app.repoPath) manifestStates.delete(id);
-      // メモや TODO・固定・しまう、だけの変更では、アプリのフォルダにファイルを作らない
-      persistManifest(updated, { create: manifest.FIELDS.some((f) => f !== 'status' && f in body) });
+      // メモや TODO・固定・分類・しまう、だけの変更では、アプリのフォルダにファイルを作らない
+      persistManifest(updated, { create: manifest.FIELDS.some((f) => !['status', 'category'].includes(f) && f in body) });
       return json(res, 200, { app: await decorate(updated) });
     }
     if (method === 'DELETE') {
@@ -579,7 +603,7 @@ async function handleApi(req, res, url) {
           const result = await gitops.pull(app.repoPath, { login });
           git.invalidate(app.repoPath);
           if (!result.ok) throw result.needLogin ? loginError('最新にするには GitHub へのログインが必要です', login || ownerOfApp(app)) : new Error(result.error);
-          return `「${app.name}」を最新にしました`;
+          return `「${displayOf(app).name}」を最新にしました`;
         });
       } else {
         jobs.run(id, 'launch', '開いています…', (job) => openApp(app, job));
@@ -705,6 +729,7 @@ async function handleApi(req, res, url) {
       startCommand: guessStartCommand(dest),
       url: guessUrl(dest),
       status: 'idea',
+      fixed: ['name', 'description'],
     }, { source: 'create' });
     persistManifest(app, { create: true });
     if (body.openClaude) openClaudeInTerminal(dest);
@@ -784,7 +809,6 @@ async function registerFolder(found, known) {
   const restored = manifest.read(found.repoPath).state === 'ok';
   const input = withManifest({
     name: found.name,
-    description: found.description || '',
     repoPath: found.repoPath,
     startCommand: found.startCommand,
     url: found.url || '',
@@ -845,7 +869,8 @@ function newAppFromGithub(repo, data) {
   return {
     ...fromFile,
     name: fromFile.name || repo.name,
-    description: fromFile.description || repo.description,
+    description: fromFile.description || '',
+    about: { github: repo.description },
     url,
     repoPath: '',
     github: repo.htmlUrl,
@@ -870,7 +895,9 @@ async function syncAccount(login, known) {
       if (existing.visibility !== visibility) patch.visibility = visibility;
       if (existing.githubPushedAt !== repo.pushedAt) patch.githubPushedAt = repo.pushedAt;
       if (!existing.github) patch.github = repo.htmlUrl;
-      if (!existing.description && repo.description) patch.description = repo.description;
+      // 前の版が説明として写していたものは消して、GitHub 側の変更に追従させる
+      if (!existing.repoPath && existing.description && existing.description === (existing.about.github || repo.description) && !existing.fixed.includes('description')) patch.description = '';
+      if (existing.about.github !== repo.description) patch.about = { ...existing.about, github: repo.description };
       if ((existing.pagesUrl || '') !== (repo.pagesUrl || '')) patch.pagesUrl = repo.pagesUrl || '';
       if (Object.keys(patch).length) store.updateApp(existing.id, patch, { source: 'github' });
       continue;
@@ -884,6 +911,7 @@ async function syncAccount(login, known) {
   for (const repo of fresh) {
     known.set(repo.key, store.addApp(newAppFromGithub(repo, manifests.get(repo.key)), { source: 'github' }));
   }
+  await readAbouts(own, known, token);
   // kanri 自身は、いま動いているフォルダにつないでおく
   const selfKey = store.githubKey((await git.info(KANRI_ROOT)).githubUrl);
   const self = selfKey && store.listApps().find((a) => store.githubKey(a.github) === selfKey);
@@ -896,6 +924,23 @@ async function syncAccount(login, known) {
     if (withPrivate || app.visibility === 'public') store.removeApp(app.id, { source: 'github', ignore: false });
   }
   return { count: own.length, withPrivate, expired, added: fresh.length };
+}
+
+// この Mac に無いものの名前と説明を、README などから読む。前に読んだときから更新されていなければ飛ばす。
+async function readAbouts(repos, known, token) {
+  const targets = repos.map((repo) => ({ repo, app: store.getApp(known.get(repo.key)?.id), readFor: `1:${repo.pushedAt}:${token ? 'login' : 'public'}` }))
+    .filter(({ app, readFor }) => app && !folderExists(app) && app.about.readFor !== readFor);
+  await inParallel(targets, 6, async ({ repo, app, readFor }) => {
+    try {
+      const found = await github.readAbout(repo, token);
+      const now = store.getApp(app.id); // 読んでいる間に外された・書き換えられたときのため
+      // 更新された直後は、少し前の内容が返ってくることがある（GitHub 側で5分ほど残る）。次の確認でもう一度読む。
+      const settled = Date.now() - Date.parse(repo.pushedAt) > 6 * 60 * 1000;
+      if (now) store.updateApp(app.id, { about: { ...now.about, ...found, readFor: settled ? readFor : '' } }, { source: 'github' });
+    } catch (err) {
+      console.error(`[kanri] ${repo.name} の説明を読めませんでした: ${err.message}`); // 次の確認でもう一度試す
+    }
+  });
 }
 
 async function inParallel(items, limit, fn) {
@@ -934,8 +979,12 @@ async function checkSelfUpdate() {
   if (process.env.KANRI_NO_UPDATE_CHECK === '1' || !fs.existsSync(path.join(KANRI_ROOT, '.git'))) return;
   const fetched = await gitops.fetch(KANRI_ROOT);
   if (!fetched.ok) return;
-  const count = await gitops.run(['rev-list', '--count', 'HEAD..@{upstream}'], { cwd: KANRI_ROOT });
-  selfUpdate = { available: count.ok ? Number(count.stdout) || 0 : 0, checkedAt: new Date().toISOString() };
+  const source = await gitops.updateSource(KANRI_ROOT);
+  const count = await gitops.run(['rev-list', '--count', `HEAD..${source}`], { cwd: KANRI_ROOT });
+  const available = count.ok ? Number(count.stdout) || 0 : 0;
+  // 中身が同じなら、更新の受け取り先だけを main に移しておく（ファイルは変わらない）
+  if (!available && source === 'origin/main') await gitops.updateFromMain(KANRI_ROOT);
+  selfUpdate = { available, checkedAt: new Date().toISOString() };
 }
 
 async function versionInfo() {

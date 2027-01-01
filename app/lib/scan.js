@@ -15,42 +15,9 @@ function readJson(file) {
   }
 }
 
-function readText(file) {
-  try {
-    return fs.readFileSync(file, 'utf8');
-  } catch {
-    return null;
-  }
-}
-
-const README_NAMES = ['README.md', 'Readme.md', 'readme.md'];
-
-// package.json の name や README の見出しから名前を推測する。無ければフォルダ名。
+// 仮の名前。見やすい名前と説明は lib/about.js が README などから補う。
 function guessName(dir) {
-  const pkg = readJson(path.join(dir, 'package.json'));
-  if (pkg?.name) return pkg.name;
-  for (const readme of README_NAMES) {
-    const text = readText(path.join(dir, readme));
-    const heading = text?.match(/^#\s+(.+)$/m);
-    if (heading) return heading[1].trim();
-  }
-  return path.basename(dir);
-}
-
-// README の見出し直後の説明文を短く拾う。登録フォームの手入力を減らすための下書き。
-function guessDescription(dir) {
-  for (const readme of README_NAMES) {
-    const text = readText(path.join(dir, readme));
-    if (!text) continue;
-    const lines = text.split(/\r?\n/);
-    const headingIdx = lines.findIndex((l) => /^#\s+/.test(l));
-    for (let i = headingIdx + 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line || line.startsWith('#') || line.startsWith('```')) continue;
-      return line.length > 140 ? `${line.slice(0, 140)}…` : line;
-    }
-  }
-  return '';
+  return readJson(path.join(dir, 'package.json'))?.name || path.basename(dir);
 }
 
 // package.json / requirements.txt などから「たぶんこれで動く」コマンドを当てる。
@@ -103,17 +70,6 @@ function guessUrl(dir) {
   return entry ? pathToFileURL(path.join(dir, entry)).href : '';
 }
 
-function detectKind(dir) {
-  if (fs.existsSync(path.join(dir, 'package.json'))) return 'node';
-  if (fs.existsSync(path.join(dir, 'requirements.txt')) || fs.existsSync(path.join(dir, 'pyproject.toml'))) return 'python';
-  if (findStaticEntry(dir)) return 'static';
-  return 'other';
-}
-
-function hasClaudeMarkers(dir) {
-  return ['CLAUDE.md', '.claude'].some((f) => fs.existsSync(path.join(dir, f)));
-}
-
 function scan(root, depth = 0, found = []) {
   let entries;
   try {
@@ -125,12 +81,9 @@ function scan(root, depth = 0, found = []) {
   if (entries.some((e) => e.name === '.git')) {
     found.push({
       name: guessName(root),
-      description: guessDescription(root),
       repoPath: root,
       startCommand: guessStartCommand(root),
       url: guessUrl(root),
-      kind: detectKind(root),
-      claudeProject: hasClaudeMarkers(root),
     });
     return found; // リポジトリの中はそれ以上掘らない（サブモジュールは対象外）
   }
@@ -148,6 +101,4 @@ module.exports = {
   guessStartCommand,
   guessUrl,
   guessName,
-  guessDescription,
-  detectKind,
 };
