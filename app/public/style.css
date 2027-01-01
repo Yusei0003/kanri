@@ -169,6 +169,8 @@ a.btn { text-decoration: none; display: inline-block; }
 .badge-remote { color: var(--accent); border-color: var(--accent); }
 .github-sync { margin-top: 12px; display: grid; gap: 8px; justify-items: start; }
 .hint.block { display: block; margin-top: 2px; }
+.app-version { margin-top: 16px; }
+.app-version.is-stale { color: var(--warn); font-weight: 600; }
 .badge-issue-warn { color: var(--warn); border-color: var(--warn); }
 .badge-issue-error { color: var(--danger); border-color: var(--danger); }
 .tag-category { background: none; border: 1px solid var(--border); }
@@ -242,7 +244,7 @@ a.btn { text-decoration: none; display: inline-block; }
 /* トースト */
 .toast[hidden] { display: none; }
 .toast {
-  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+  position: fixed; inset: auto auto 20px 50%; margin: 0; border: 0; transform: translateX(-50%);
   background: var(--text); color: var(--bg); padding: 10px 20px; border-radius: var(--radius);
   z-index: 50; font-size: 13px; box-shadow: var(--shadow); max-width: 90vw;
 }

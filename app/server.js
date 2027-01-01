@@ -23,6 +23,17 @@ const PORT = Number(process.env.PORT) || 7788;
 const HOST = '127.0.0.1'; // 外部からは接続できない
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
+// いま動いている版と、フォルダにある版。「更新したのに開き直していない」ことに気づけるようにする。
+async function codeVersion() {
+  const root = path.join(__dirname, '..');
+  if (fs.existsSync(path.join(root, '.git'))) {
+    const log = await gitops.run(['log', '-1', '--format=%h（%cs）'], { cwd: root, timeout: 5000 });
+    if (log.ok && log.stdout.trim()) return log.stdout.trim();
+  }
+  return 'ZIP 版';
+}
+const runningVersion = codeVersion();
+
 const STATUS_LABELS = {
   idea: '構想',
   developing: '開発中',
@@ -295,6 +306,11 @@ async function handleApi(req, res, url) {
   // ランチャーが「もう起動しているか」を見分けるための応答。
   if (resource === 'health' && method === 'GET') {
     return json(res, 200, { ok: true, app: 'kanri', pid: process.pid, port: PORT, platform: process.platform });
+  }
+
+  if (resource === 'version' && method === 'GET') {
+    const [running, onDisk] = await Promise.all([runningVersion, codeVersion()]);
+    return json(res, 200, { running, onDisk, restartNeeded: running !== onDisk });
   }
 
   if (resource === 'shutdown' && method === 'POST') {

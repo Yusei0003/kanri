@@ -110,7 +110,7 @@ async function api(path, options = {}) {
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `通信に失敗しました (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `通信に失敗しました (${res.status})`), { status: res.status });
   return data;
 }
 
@@ -120,8 +120,16 @@ function toast(message, isError = false) {
   node.textContent = message;
   node.classList.toggle('is-error', isError);
   node.hidden = false;
+  // 設定などの画面（ダイアログ）を開いていても、その裏に隠れずに一番手前に出す
+  if (node.showPopover) {
+    if (node.matches(':popover-open')) node.hidePopover();
+    node.showPopover();
+  }
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { node.hidden = true; }, 3600);
+  toastTimer = setTimeout(() => {
+    if (node.hidePopover && node.matches(':popover-open')) node.hidePopover();
+    node.hidden = true;
+  }, 3600);
 }
 
 const guard = (fn) => async (...args) => {
@@ -706,6 +714,26 @@ async function loadGithubStatus() {
   renderGithubStatus();
 }
 
+// 設定画面のいちばん下に版を出す。更新したあと開き直していなければ知らせる。
+async function loadVersion() {
+  let text;
+  let stale = false;
+  try {
+    const v = await api('/version');
+    stale = v.restartNeeded;
+    text = stale
+      ? `⚠ 新しい版（${v.onDisk}）が入っていますが、まだ古い版（${v.running}）で動いています。kanri を終了（⌘Q）して開き直してください。`
+      : `kanri の版: ${v.running}`;
+  } catch (err) {
+    // 画面だけ新しく、動いている本体が古いとき（更新後に開き直していない）は、この問い合わせ自体が無い
+    stale = err.status === 404;
+    text = stale ? '⚠ 古い版のまま動いています。kanri を終了（⌘Q）して開き直してください。' : '';
+  }
+  const node = $('#app-version');
+  node.textContent = text;
+  node.classList.toggle('is-stale', stale);
+}
+
 function renderSettingsRoots(roots) {
   $('#settings-roots').replaceChildren(...roots.map((root) => el('li', {}, [
     el('span', { className: 'mono', textContent: root }),
@@ -752,10 +780,11 @@ function requireRoots() {
   return false;
 }
 
-async function runGithubSync() {
+// knownIds: この確認を始める前に一覧にあったアプリ（何件増えたかを数えるため）
+async function runGithubSync(knownIds = new Set(state.apps.map((a) => a.id))) {
   state.github = { ...(state.github || { accounts: {} }), running: true };
   renderGithubStatus();
-  const before = state.apps.length;
+  $('#github-sync-area').scrollIntoView({ block: 'nearest' });
   try {
     state.github = await api('/github/sync', { method: 'POST' });
   } finally {
@@ -763,8 +792,12 @@ async function runGithubSync() {
     renderGithubStatus();
   }
   await refresh();
-  const added = state.apps.length - before;
-  if (added > 0) toast(`GitHub から ${added}件を一覧に載せました`);
+  // 何も増えなくても、確認が終わったことは必ず知らせる
+  const results = state.accounts.map((a) => state.github.accounts?.[a.login]).filter(Boolean);
+  const failed = results.find((r) => r.error);
+  const added = state.apps.filter((a) => isGithubOnly(a) && !knownIds.has(a.id)).length;
+  if (failed) toast(failed.error, true);
+  else toast(added > 0 ? `GitHub を確認し、${added}件を一覧に載せました` : 'GitHub を確認しました。新しく載せるものはありませんでした');
 }
 
 // ---------- 新しく作る ----------
@@ -883,10 +916,12 @@ let knownAppIds = null; // 自動検出で新しく増えたアプリを見分�
 async function refresh() {
   const { apps } = await api('/apps');
   if (knownAppIds) {
-    const detected = apps.filter((a) => a.autoDetected && !knownAppIds.has(a.id));
-    if (detected.length) {
-      toast(`📂 監視フォルダから自動検出: ${detected.map((a) => a.name).join('、')}`);
-    }
+    const added = apps.filter((a) => a.autoDetected && !knownAppIds.has(a.id));
+    const names = (list) => list.slice(0, 3).map((a) => a.name).join('、') + (list.length > 3 ? ` ほか${list.length - 3}件` : '');
+    const remote = added.filter(isGithubOnly);
+    const local = added.filter((a) => !isGithubOnly(a));
+    if (local.length) toast(`📂 監視フォルダから自動検出: ${names(local)}`);
+    else if (remote.length) toast(`GitHub から一覧に載せました: ${names(remote)}`);
   }
   knownAppIds = new Set(apps.map((a) => a.id));
   state.apps = apps;
@@ -963,6 +998,7 @@ function wireEvents() {
   $('#btn-settings').addEventListener('click', guard(async () => {
     await loadSettings();
     loadGithubStatus().catch(() => {});
+    loadVersion();
     if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
     $('#settings-new-root').focus();
   }));
@@ -974,13 +1010,14 @@ function wireEvents() {
       email: $('#account-email').value.trim(),
     };
     if (!/^[A-Za-z0-9-]+$/.test(account.login)) return toast('アカウント名は英数字とハイフンだけです', true);
+    // 登録した時点で裏の確認も始まるので、増えた件数は登録前と比べる
+    const knownIds = new Set(state.apps.map((a) => a.id));
     await patchSettings({ accounts: [...state.accounts.filter((a) => a.login.toLowerCase() !== account.login.toLowerCase()), account] });
     e.target.reset();
     toast(`@${account.login} を登録しました。GitHub のリポジトリを確認します`);
-    await refresh();
-    await runGithubSync();
+    await runGithubSync(knownIds);
   }));
-  $('#btn-github-sync').addEventListener('click', guard(runGithubSync));
+  $('#btn-github-sync').addEventListener('click', guard(() => runGithubSync()));
   $('#github-auto-sync').addEventListener('change', guard(async (e) => {
     await patchSettings({ githubAutoSync: e.target.checked });
   }));

@@ -176,6 +176,7 @@
     <ul id="github-sync-status" class="todo-list"></ul>
     <button type="button" class="btn btn-sm" id="btn-github-sync">今すぐ GitHub を確認</button>
   </div>
+  <p class="hint app-version" id="app-version"></p>
   <div class="dialog-actions">
     <span class="spacer"></span>
     <button type="button" class="btn" id="btn-settings-close">閉じる</button>
@@ -296,7 +297,7 @@
   </div>
 </aside>
 
-<div id="toast" class="toast" hidden></div>
+<div id="toast" class="toast" popover="manual" role="status" hidden></div>
 <script src="/app.js"></script>
 </body>
 </html>
