@@ -846,7 +846,8 @@ async function autoScanOnce() {
 // 設定に登録した GitHub アカウントのリポジトリを読み、台帳に無いものを登録する（この Mac に無くても）。
 // GitHub には書き込まない。フォークは自分のアプリではないことが多いので載せない。
 const GITHUB_SYNC_INTERVAL_MS = 30 * 60 * 1000;
-const githubState = { running: null, lastRunAt: null, accounts: {} }; // login -> 結果
+// lastRunAt: 最後に試した時刻（次に見にいく間隔に使う）。lastOkAt: 全アカウントを読めた最後の時刻（画面に出す）
+const githubState = { running: null, lastRunAt: null, lastOkAt: null, accounts: {} }; // accounts: login -> 結果
 
 const isLocalUrl = (url) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(url);
 
@@ -1004,18 +1005,21 @@ function githubSyncOnce({ force = false } = {}) {
   githubState.running = (async () => {
     const known = await appsByGithubKey();
     let total = 0;
+    let failed = false;
     for (const { login } of accounts) {
       try {
         const result = await syncAccount(login, known);
         githubState.accounts[login] = { at: new Date().toISOString(), ...result, error: null };
         total += result.added;
       } catch (err) {
+        failed = true;
         githubState.accounts[login] = { at: new Date().toISOString(), error: err.message };
         console.error(`[kanri] GitHub（@${login}）を読めませんでした:`, err.message);
       }
     }
     await checkForUpdates();
     githubState.lastRunAt = new Date().toISOString();
+    if (!failed) githubState.lastOkAt = githubState.lastRunAt;
     if (total > 0) console.log(`[kanri] GitHub から ${total} 件を登録しました`);
     return githubState;
   })().finally(() => { githubState.running = null; });
@@ -1025,6 +1029,7 @@ function githubSyncOnce({ force = false } = {}) {
 const publicGithubState = () => ({
   running: Boolean(githubState.running),
   lastRunAt: githubState.lastRunAt,
+  lastOkAt: githubState.lastOkAt,
   accounts: githubState.accounts,
   suggestedLogin,
 });

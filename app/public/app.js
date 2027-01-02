@@ -439,9 +439,12 @@ function renderList() {
 // 上の帯とお知らせ
 function renderStatus() {
   const results = state.accounts.map((a) => [a.login, state.github.accounts?.[a.login]]);
-  $('#sync-status').replaceChildren(...(state.github.running
+  const { running, lastRunAt, lastOkAt } = state.github;
+  const failed = results.some(([, r]) => r?.error);
+  $('#sync-status').replaceChildren(...(running
     ? [el('span', { className: 'spinner' }), 'GitHub を確認しています…']
-    : state.github.lastRunAt ? [`GitHub を確認: ${relativeTime(state.github.lastRunAt)}`] : []));
+    : failed ? [lastOkAt ? `最後に GitHub を確認できたのは ${relativeTime(lastOkAt)}` : 'GitHub をまだ確認できていません']
+      : lastRunAt ? [`GitHub を確認: ${relativeTime(lastRunAt)}`] : []));
   $('#btn-sync').disabled = Boolean(state.github.running);
 
   const banners = [];

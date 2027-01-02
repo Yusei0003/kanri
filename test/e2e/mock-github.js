@@ -7,6 +7,8 @@ const who = (req) => ({ [`Bearer ${TOKEN}`]: 'alice', [`Bearer ${WEAK}`]: 'alice
 http.createServer((req, res) => {
   const send = (c, b, h = {}) => { res.writeHead(c, { 'content-type': 'application/json', ...h }); res.end(JSON.stringify(b)); };
   const u = new URL(req.url, 'http://x'); const me = who(req);
+  // repos/down-名前 というファイルがある間は、そのアカウントの通信だけ切る（つながらないときの確認用）
+  if (fs.existsSync(`${R}/down-${me || u.pathname.match(/^\/users\/([^/]+)/)?.[1].toLowerCase()}`)) return req.socket.destroy();
   if (req.headers.authorization && !me) return send(401, { message: 'Bad credentials' });
   const users = { alice: { id: 11, login: 'Alice', name: 'ありす' }, bob: { id: 22, login: 'bob', name: null }, carol: { id: 33, login: 'carol', name: 'キャロル' }, dave: { id: 44, login: 'dave', name: 'でいぶ' } };
   const all = db();

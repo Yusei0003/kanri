@@ -48,6 +48,11 @@ const sh = (c, cwd) => execSync(c, { env: { PATH: process.env.PATH, HOME: H }, c
   await p.locator('.group-head[data-group="バスケ"]').click(); await row('tt-maker').waitFor({ state: 'detached' }); await p.reload(); await row('eng').waitFor(); ok('畳んだことを覚えている', await row('tt-maker').count() === 0);
   await p.fill('#search', 'タイムテーブル'); ok('探すと畳んだ中からも出る', await row('tt-maker').count() === 1); await p.fill('#search', '');
   await p.uncheck('#group'); ok('分類ごとをやめると、行に分類が付く', await p.locator('.group-head').count() === 0 && (await row('eng').locator('.app-category').textContent()) === '仕事'); await p.check('#group');
+  // つながらないとき、「確認した時刻」を進めない
+  const gh = () => p.evaluate(() => fetch('/api/state').then((r) => r.json()).then((s) => s.github)); const head = () => p.textContent('#sync-status'); const before = await gh(); const down = W + '/repos/down-dave';
+  fs.writeFileSync(down, ''); await p.waitForTimeout(1100); await p.click('#btn-sync'); await p.locator('.banner', { hasText: 'つながりませんでした' }).waitFor(); const during = await gh(); await p.screenshot({ path: W + '/shots/c4-offline.png' });
+  ok('つながらないときは、最後に確認できた時刻のまま', /^最後に GitHub を確認できたのは/.test(await head()) && during.lastOkAt === before.lastOkAt && during.lastRunAt > before.lastRunAt, `${await head()} ${JSON.stringify([before.lastOkAt, during.lastOkAt])}`); ok('つながらなくても一覧は残る', await row('eng').count() === 1);
+  fs.unlinkSync(down); await p.locator('.banner').getByText('もう一度確認').click(); await p.locator('.banner', { hasText: 'つながりませんでした' }).waitFor({ state: 'detached' }); ok('つながれば元の表示に戻る', await head() === 'GitHub を確認: たった今' && (await gh()).lastOkAt > before.lastOkAt, await head());
   await p.setViewportSize({ width: 520, height: 800 }); await p.click('#btn-classify'); ok('狭くても横にはみ出さない', await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.querySelector('#classify-dialog').scrollWidth <= innerWidth));
   ok('画面のエラーなし', errs.length === 0, errs.join()); console.log(`${pass} ok / ${fail} NG`); await b.close();
 })().catch((e) => { console.error(String(e).slice(0, 900)); process.exit(1); });
